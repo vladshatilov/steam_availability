@@ -65,7 +65,8 @@ $Cfg = @{
     ReprobeEvery    = 40        # раз в N циклов заново проверять, не начали ли роутер/хоп провайдера отвечать на ping
     Notify          = $true     # уведомления Windows о сбое и восстановлении
     NotifyHardAfter = 2         # серьёзный сбой (провайдер, роутер, DNS, зарубеж): уведомить после N циклов подряд
-    NotifySoftAfter = 4         # Cloudflare / Steam / IPv6: после N циклов подряд (~1 мин)
+    NotifySoftAfter = 4         # Cloudflare / Steam: после N циклов подряд (~1 мин)
+    NotifyResumeGrace = 4       # после выхода из сна N циклов не уведомлять: сеть поднимается не сразу
     ReportMinLoss   = 2         # в отчёте не показывать инциденты LOSS короче N циклов
     RetentionDays   = 10        # удалять CSV, трассировки, снапшоты, отчёты и строки events.log старше N дней (0 = не удалять)
     KeepSnapshots   = 3         # сколько последних снапшотов хранить всегда, независимо от возраста
@@ -90,8 +91,7 @@ $VerdictHelp = [ordered]@{
     'STEAM_ALL'         = 'зарубеж работает, а Steam целиком (web + CM) нет: Steam лежит или блокировка'
     'STEAM_CM'          = 'CM-серверы Steam недоступны по TCP: клиент Steam уходит в "нет соединения", магазин может работать'
     'STEAM_WEB'         = 'store/community/api не открываются, CM-серверы доступны'
-    'IPV6'              = 'IPv4 работает, IPv6 нет: проблема IPv6 у провайдера или роутера'
-    'LOSS'              = 'не прошло несколько проверок или одна и та же два цикла подряд (потери/таймауты)'
+    'LOSS'             = 'не прошло несколько проверок или одна и та же два цикла подряд (потери/таймауты)'
     'NO_DATA'           = 'монитор не работал (сон ПК, закрыт скрипт)'
 }
 
@@ -107,7 +107,15 @@ $CatNames = [ordered]@{
     CF_BIG     = 'Cloudflare 256 КБ (замедление ТСПУ)'
     STEAM_HTTP = 'Steam: магазин / community / API'
     STEAM_CM   = 'Steam: серверы подключения клиента (CM)'
-    IPV6       = 'IPv6: ping (Google, Cloudflare)'
+    IPV6       = 'IPv6 (доп., на вердикт не влияет)'
+}
+
+# IPv6 - дополнительная проверка: в вердикт не входит, уведомлений не вызывает, в отчёте отдельный раздел
+$Ipv6Help = [ordered]@{
+    'OK'      = 'IPv6 работает'
+    'NO_ADDR' = 'нет глобального IPv6-адреса: Windows всё отправляет по IPv4, на работу не влияет'
+    'DOWN'    = 'IPv6-адрес есть, но IPv6 не работает: программы без быстрого отката на IPv4 могут подвисать на сайтах с IPv6 (ya.ru, google, youtube, cloudflare). Браузеры и Steam почти не страдают'
+    'PARTIAL' = 'часть IPv6-проверок не прошла'
 }
 
 $HardVerdicts = @('LINK_DOWN', 'LAN_ROUTER', 'PROVIDER_EDGE', 'PROVIDER_UPSTREAM', 'PROVIDER', 'DNS', 'INTL_DOWN')
@@ -119,7 +127,6 @@ $FlagCats = @{
     STEAM_ALL   = @('STEAM_HTTP', 'STEAM_CM')
     STEAM_CM    = @('STEAM_CM')
     STEAM_WEB   = @('STEAM_HTTP')
-    IPV6        = @('IPV6')
 }
 
 $SocketErrorCodes = @{
@@ -147,10 +154,38 @@ $EventsFile = Join-Path $OutDir 'events.log'
 $TracesDir = Join-Path $OutDir 'traces'
 $ReportsDir = Join-Path $OutDir 'reports'
 
+# HTTP-проверки ходят только по IPv4. IPv6 у многих провайдеров/роутеров работает урывками: адрес есть, а трафик
+# не идёт. .NET в таком случае сначала ждёт IPv6 и ловит таймаут на сайтах с IPv6 (ya.ru, google, cloudflare),
+# и сбой IPv6 выглядел бы как сбой РФ/зарубежа/Cloudflare. IPv6 проверяется отдельно (ping, категория IPV6)
+if (-not ('NetmonHttp' -as [type])) {
+    Add-Type -TypeDefinition @'
+using System;
+using System.Net;
+using System.Net.Http;
+using System.Net.Sockets;
+public static class NetmonHttp {
+    public static SocketsHttpHandler CreateIpv4Handler() {
+        var handler = new SocketsHttpHandler { UseProxy = false, AllowAutoRedirect = false };
+        handler.ConnectCallback = async (context, token) => {
+            var addresses = await Dns.GetHostAddressesAsync(context.DnsEndPoint.Host, AddressFamily.InterNetwork, token).ConfigureAwait(false);
+            if (addresses.Length == 0) { throw new SocketException((int)SocketError.HostNotFound); }
+            var socket = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp) { NoDelay = true };
+            try {
+                await socket.ConnectAsync(addresses, context.DnsEndPoint.Port, token).ConfigureAwait(false);
+                return new NetworkStream(socket, true);
+            } catch {
+                socket.Dispose();
+                throw;
+            }
+        };
+        return handler;
+    }
+}
+'@
+}
+
 # HttpClient без прокси (проверяем реальный путь) и без keep-alive (каждый раз новый TCP+TLS, чтобы DPI был виден)
-$Handler = [System.Net.Http.HttpClientHandler]::new()
-$Handler.UseProxy = $false
-$Handler.AllowAutoRedirect = $false
+$Handler = [NetmonHttp]::CreateIpv4Handler()
 $Http = [System.Net.Http.HttpClient]::new($Handler)
 $Http.Timeout = [TimeSpan]::FromSeconds(8)
 $Http.DefaultRequestHeaders.ConnectionClose = $true
@@ -528,9 +563,48 @@ function New-Notifier {
     }
 }
 
+function Clear-Notifications($Notifier) {
+    # Windows убирает уведомления значка из Центра уведомлений, когда значок удаляют из трея:
+    # пересоздаём значок, чтобы там оставалось только последнее уведомление, а не вся история
+    if (-not $Notifier) { return }
+    try { $Notifier.Visible = $false; $Notifier.Visible = $true } catch { }
+}
+
 function Send-Notification($Notifier, [string]$Title, [string]$Text, [string]$Kind = 'Warning') {
     if (-not $Notifier) { return }
+    Clear-Notifications $Notifier
     try { $Notifier.ShowBalloonTip(10000, $Title, $Text, [System.Windows.Forms.ToolTipIcon]::$Kind) } catch { }
+}
+
+function Test-SessionLocked {
+    # true, если экран заблокирован (Win+L, блокировка по таймауту). Уведомления в это время копятся
+    # в очереди и вываливаются пачкой после разблокировки, поэтому на блокировке их не показываем
+    try {
+        if (-not ('NetmonSession' -as [type])) {
+            Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public static class NetmonSession {
+    [DllImport("wtsapi32.dll", SetLastError = true)]
+    static extern bool WTSQuerySessionInformationW(IntPtr server, int sessionId, int infoClass, out IntPtr buffer, out int bytes);
+    [DllImport("wtsapi32.dll")]
+    static extern void WTSFreeMemory(IntPtr memory);
+    // WTSSessionInfoEx (25) -> WTSINFOEXW: Level (4 байта) + выравнивание до 8 (в union есть LARGE_INTEGER),
+    // дальше SessionId (8), SessionState (12), SessionFlags (16): 0 = заблокирован, 1 = разблокирован, -1 = неизвестно
+    public static bool IsLocked() {
+        IntPtr buffer;
+        int bytes;
+        if (!WTSQuerySessionInformationW(IntPtr.Zero, -1, 25, out buffer, out bytes)) { return false; }
+        try { return Marshal.ReadInt32(buffer, 0) == 1 && Marshal.ReadInt32(buffer, 16) == 0; }
+        finally { WTSFreeMemory(buffer); }
+    }
+}
+'@
+        }
+        return [NetmonSession]::IsLocked()
+    } catch {
+        return $false
+    }
 }
 
 # ----------------------------------------------------------------------------------------------------------------
@@ -688,6 +762,9 @@ function Initialize-Context($Summary, [string]$Label = 'START') {
         BadSince        = ''
         NotifiedVerdict = ''
         Notifier        = $null
+        LastIpv6        = ''
+        Quiet           = $false
+        QuietUntil      = 0
     }
     if (-not $ctx.GwPingable) { Write-Host "Роутер $($ctx.Gateway) не отвечает на ping: проверка роутера отключена (перепроверка раз в $($Cfg.ReprobeEvery) циклов)" -ForegroundColor Yellow }
     if ($ispHop -and -not $ctx.IspPingable) { Write-Host "Первый хоп провайдера $ispHop не отвечает на ping: PROVIDER_EDGE/UPSTREAM различать не будем" -ForegroundColor Yellow }
@@ -701,7 +778,7 @@ function Update-Context($Ctx, $Route) {
     Write-NetEvent ("ROUTE_CHANGE '{0}' gw {1} -> '{2}' gw {3}" -f $Ctx.Alias, $Ctx.Gateway, $Route.Alias, $Route.Gateway) 'Magenta'
     $summary = [pscustomobject]@{ IspHop = Resolve-IspHop $Route.Gateway; SteamCm = $Ctx.SteamCm; PublicIp = $Ctx.PublicIp }
     $new = Initialize-Context $summary 'ROUTE'
-    foreach ($field in 'Cycle', 'LastVerdict', 'LastLink', 'LastTrace', 'TraceJobs', 'PrevUnexplained', 'BadStreak', 'BadSince', 'NotifiedVerdict', 'Notifier') {
+    foreach ($field in 'Cycle', 'LastVerdict', 'LastLink', 'LastTrace', 'TraceJobs', 'PrevUnexplained', 'BadStreak', 'BadSince', 'NotifiedVerdict', 'Notifier', 'LastIpv6', 'Quiet', 'QuietUntil') {
         $new.$field = $Ctx.$field
     }
     return $new
@@ -834,9 +911,9 @@ function Get-Verdict {
     if ((& $noneOk 'STEAM_HTTP') -and (& $noneOk 'STEAM_CM')) { $flags.Add('STEAM_ALL') }
     elseif (& $noneOk 'STEAM_CM') { $flags.Add('STEAM_CM') }
     elseif (& $noneOk 'STEAM_HTTP') { $flags.Add('STEAM_WEB') }
-    if (& $noneOk 'IPV6') { $flags.Add('IPV6') }
 
-    $explained = @($flags | ForEach-Object { $FlagCats[$_] })
+    # IPv6 - дополнительная проверка (см. Get-Ipv6State): ни флага, ни LOSS
+    $explained = @(@($flags | ForEach-Object { $FlagCats[$_] }) + 'IPV6')
     $unexplained = @(@($Checks) | Where-Object { $_ -and -not $_.Ok -and $_.Cat -notin $explained } |
         ForEach-Object { '{0}|{1}' -f $_.Cat, $_.Target } | Select-Object -Unique)
     # одиночный сбой одной проверки (8.8.8.8 режет ICMP, api.steampowered.com иногда медлит) - не LOSS
@@ -845,6 +922,24 @@ function Get-Verdict {
 
     $verdict = if ($flags.Count) { $flags -join '+' } else { 'OK' }
     return & $result $verdict $unexplained
+}
+
+function Get-Ipv6State($Row) {
+    # Состояние IPv6 по строке CSV: OK / NO_ADDR / DOWN / PARTIAL, '' = не проверялось.
+    # destinationscopemismatch в старых данных = ping пытался уйти без глобального адреса, то же, что NO_ADDR
+    $cell = "$($Row.IPV6)"
+    if ($cell -eq 'noaddr' -or "$($Row.Fails)" -match 'IPV6:[^;]*=destinationscopemismatch') { return 'NO_ADDR' }
+    if ($cell -notmatch '^(\d+)/(\d+)') { return '' }
+    if ($Matches[1] -eq $Matches[2]) { return 'OK' }
+    if ($Matches[1] -eq '0') { return 'DOWN' }
+    return 'PARTIAL'
+}
+
+function ConvertTo-MainVerdict([string]$Verdict) {
+    # данные старых версий: IPv6 был флагом вердикта (IPV6, CF_THROTTLE+IPV6+LOSS). Теперь он отдельно
+    $flags = @($Verdict -split '\+' | Where-Object { $_ -and $_ -ne 'IPV6' })
+    if ($flags.Count) { return $flags -join '+' }
+    return 'OK'
 }
 
 function Invoke-Cycle($Ctx, $Route) {
@@ -861,6 +956,8 @@ function Invoke-Cycle($Ctx, $Route) {
     if ($Ctx.IspPingable) { $async.Add((Start-Check 'ISP' 'ping' $Ctx.IspHop)) }
     foreach ($tgt in $Cfg.RuPing) { $async.Add((Start-Check 'RU_PING' 'ping' $tgt)) }
     foreach ($tgt in $Cfg.IntlPing) { $async.Add((Start-Check 'INTL_PING' 'ping' $tgt)) }
+    # глобальный IPv6-адрес у многих то появляется, то пропадает (роутер раздаёт короткоживущий префикс): смотрим каждый цикл
+    $Ctx.HasIpv6 = Test-Ipv6Available
     if ($Ctx.HasIpv6) { foreach ($tgt in $Cfg.Ipv6Ping) { $async.Add((Start-Check 'IPV6' 'ping' $tgt)) } }
     foreach ($tgt in $Cfg.RuHttp) { $async.Add((Start-Check 'RU_HTTP' 'http' $tgt)) }
     foreach ($tgt in $Cfg.IntlHttp) { $async.Add((Start-Check 'INTL_HTTP' 'http' $tgt)) }
@@ -905,6 +1002,7 @@ function Invoke-Cycle($Ctx, $Route) {
     foreach ($cat in 'GW', 'ISP', 'DNS', 'RU_PING', 'INTL_PING', 'RU_HTTP', 'INTL_HTTP', 'CF_HTTP', 'CF_BIG', 'STEAM_HTTP', 'STEAM_CM', 'IPV6') {
         $row[$cat] = Format-Cat $byCat[$cat]
     }
+    if (-not $Ctx.HasIpv6) { $row.IPV6 = 'noaddr' }
     $row.Verdict = $judged.Verdict
     $row.Fails = $fails
     return [pscustomobject]@{ Row = [pscustomobject]$row; Checks = $checks.ToArray() }
@@ -931,9 +1029,9 @@ function Get-TraceTargets([string]$Verdict, $Checks, $Ctx) {
             '^LAN_ROUTER$' { $targets[$Ctx.Gateway] = $flag }
             '^PROVIDER' { $targets['77.88.8.8'] = $flag }
             '^INTL_DOWN$' { $targets['8.8.8.8'] = $flag }
-            '^(CF_|STEAM_|IPV6$|LOSS$)' {
+            '^(CF_|STEAM_|LOSS$)' {
                 $cats = if ($flag -eq 'LOSS') { $null } else { $FlagCats[$flag] }
-                $hosts = @($Checks | Where-Object { -not $_.Ok -and $_.Cat -ne 'DNS' -and (-not $cats -or $_.Cat -in $cats) } |
+                $hosts = @($Checks | Where-Object { -not $_.Ok -and $_.Cat -notin 'DNS', 'IPV6' -and (-not $cats -or $_.Cat -in $cats) } |
                     ForEach-Object { Get-CheckHost $_ } | Where-Object { $_ } | Select-Object -Unique -First $Cfg.TracesPerFlag)
                 foreach ($hostName in $hosts) { if (-not $targets.Contains($hostName)) { $targets[$hostName] = $flag } }
             }
@@ -942,19 +1040,35 @@ function Get-TraceTargets([string]$Verdict, $Checks, $Ctx) {
     return $targets
 }
 
-function Update-Notification($Ctx, $Row) {
-    # Уведомление, когда сбой держится N циклов подряд, и когда он закончился. Одиночный LOSS не считается
+function Send-ProblemNotification($Ctx, [string]$Prefix = '') {
+    # уведомление о текущем сбое $Ctx.NotifiedVerdict, который идёт с $Ctx.BadSince
+    $flag = ($Ctx.NotifiedVerdict -split '\+')[0]
+    $isHard = $flag -in $HardVerdicts
+    Send-Notification $Ctx.Notifier "netmon: $Prefix$($Ctx.NotifiedVerdict)" ("с {0}: {1}" -f $Ctx.BadSince.Substring(11), $VerdictHelp[$flag]) $(if ($isHard) { 'Error' } else { 'Warning' })
+}
+
+function Update-Notification($Ctx, $Row, [bool]$Quiet = $false) {
+    # Уведомление, когда сбой держится N циклов подряд, и когда он закончился. Одиночный LOSS не считается.
+    # $Quiet (экран заблокирован / только что вышли из сна): состояние ведём как обычно, но ничего не показываем.
+    # После разблокировки - одно уведомление, если сбой идёт прямо сейчас; если всё в порядке - ничего
+    $wasQuiet = $Ctx.Quiet
+    $Ctx.Quiet = $Quiet
+    $hiddenNote = if ($Quiet) { ' (не показано: экран заблокирован или выход из сна)' } else { '' }
     $isProblem = $Row.Verdict -ne 'OK' -and $Row.Verdict -ne 'LOSS'
     if (-not $isProblem) {
         if ($Ctx.NotifiedVerdict) {
             $since = [datetime]::ParseExact($Ctx.BadSince, 'yyyy-MM-dd HH:mm:ss', $null)
             $duration = [datetime]::ParseExact($Row.Time, 'yyyy-MM-dd HH:mm:ss', $null) - $since
-            Send-Notification $Ctx.Notifier 'netmon: восстановилось' ("{0} длился {1:hh\:mm\:ss}" -f $Ctx.NotifiedVerdict, $duration) 'Info'
-            Write-NetEvent "NOTIFY восстановилось после $($Ctx.NotifiedVerdict), $('{0:hh\:mm\:ss}' -f $duration)" 'DarkGray' $Row.Time
+            if (-not $Quiet) {
+                Send-Notification $Ctx.Notifier 'netmon: восстановилось' ("{0} длился {1:hh\:mm\:ss}" -f $Ctx.NotifiedVerdict, $duration) 'Info'
+            }
+            Write-NetEvent "NOTIFY восстановилось после $($Ctx.NotifiedVerdict), $('{0:hh\:mm\:ss}' -f $duration)$hiddenNote" 'DarkGray' $Row.Time
         }
         $Ctx.BadStreak = 0
         $Ctx.BadSince = ''
         $Ctx.NotifiedVerdict = ''
+        # разблокировали, а проблем нет: убираем всё, что могло остаться в Центре уведомлений с прошлого раза
+        if ($wasQuiet -and -not $Quiet) { Clear-Notifications $Ctx.Notifier }
         return
     }
     if ($Ctx.BadStreak -eq 0) { $Ctx.BadSince = $Row.Time }
@@ -962,18 +1076,43 @@ function Update-Notification($Ctx, $Row) {
     $isHard = ($Row.Verdict -split '\+')[0] -in $HardVerdicts
     $threshold = if ($isHard) { $Cfg.NotifyHardAfter } else { $Cfg.NotifySoftAfter }
     if (-not $Ctx.NotifiedVerdict -and $Ctx.BadStreak -ge $threshold) {
-        $flag = ($Row.Verdict -split '\+')[0]
-        Send-Notification $Ctx.Notifier "netmon: $($Row.Verdict)" ("с {0}: {1}" -f $Ctx.BadSince.Substring(11), $VerdictHelp[$flag]) $(if ($isHard) { 'Error' } else { 'Warning' })
-        Write-NetEvent "NOTIFY $($Row.Verdict)" 'DarkGray' $Row.Time
         $Ctx.NotifiedVerdict = $Row.Verdict
+        if (-not $Quiet) { Send-ProblemNotification $Ctx }
+        Write-NetEvent "NOTIFY $($Row.Verdict)$hiddenNote" 'DarkGray' $Row.Time
+    } elseif ($wasQuiet -and -not $Quiet) {
+        # разблокировали посреди сбоя: одно уведомление о текущем состоянии вместо накопленной пачки
+        if ($Ctx.NotifiedVerdict) {
+            Send-ProblemNotification $Ctx 'сейчас '
+            Write-NetEvent "NOTIFY после разблокировки: сейчас $($Ctx.NotifiedVerdict)" 'DarkGray' $Row.Time
+        } else {
+            Clear-Notifications $Ctx.Notifier
+        }
     }
 }
 
-function Update-State($Ctx, $Result) {
+function Reset-AfterResume($Ctx, [double]$GapSec) {
+    # ПК спал / был в гибернации: сбой "до сна" и сбой "после" - разные события, длительность через сон бессмысленна.
+    # Состояние уведомлений сбрасываем молча, старые уведомления убираем, первые циклы после сна не уведомляем
+    Write-NetEvent ('RESUME монитор не работал {0:N0} мин (сон/гибернация), уведомления приглушены на {1} цикла' -f ($GapSec / 60), $Cfg.NotifyResumeGrace) 'DarkCyan'
+    Clear-Notifications $Ctx.Notifier
+    $Ctx.BadStreak = 0
+    $Ctx.BadSince = ''
+    $Ctx.NotifiedVerdict = ''
+    $Ctx.PrevUnexplained = @()
+    $Ctx.QuietUntil = $Ctx.Cycle + $Cfg.NotifyResumeGrace
+}
+
+function Update-State($Ctx, $Result, [bool]$Quiet = $false) {
     $row = $Result.Row
     if ($row.Link -ne $Ctx.LastLink) {
         Write-NetEvent "LINK $($Ctx.LastLink) -> $($row.Link) (адаптер '$($Ctx.Alias)')" 'Magenta' $row.Time
         $Ctx.LastLink = $row.Link
+    }
+    $ipv6State = Get-Ipv6State $row
+    if ($ipv6State -and $ipv6State -ne $Ctx.LastIpv6) {
+        $prevIpv6 = if ($Ctx.LastIpv6) { $Ctx.LastIpv6 } else { 'START' }
+        Write-NetEvent "IPV6 $prevIpv6 -> $ipv6State ($($Ipv6Help[$ipv6State]))" 'DarkGray' $row.Time
+        $Ctx.LastIpv6 = $ipv6State
     }
     $prevBase = ($Ctx.LastVerdict -split '\+')[0]
     $recovered = $prevBase -in $HardVerdicts -and $row.Verdict -eq 'OK'
@@ -993,7 +1132,7 @@ function Update-State($Ctx, $Result) {
         }
         $Ctx.LastVerdict = $row.Verdict
     }
-    Update-Notification $Ctx $row
+    Update-Notification $Ctx $row $Quiet
     if ($recovered -or ($Ctx.Cycle % $Cfg.PublicIpEvery -eq 0)) {
         $ip = Get-PublicIp
         if ($ip -and $ip -ne $Ctx.PublicIp) {
@@ -1013,7 +1152,7 @@ function Write-CycleLine($Row) {
     $line = '{0} {1,-20} gw {2,-9} ru {3,-9} intl {4,-9} dns {5,-5} cf {6,-9} cf256k {7,-9} steam {8,-9} cm {9}' -f
         $Row.Time.Substring(11), $Row.Verdict, $Row.GW, $Row.RU_PING, $Row.INTL_PING, $Row.DNS.Split(' ')[0],
         $Row.CF_HTTP, $Row.CF_BIG, $Row.STEAM_HTTP, $Row.STEAM_CM
-    if ($Row.IPV6 -and $Row.IPV6 -ne '-') { $line += " v6 $($Row.IPV6)" }
+    if ($Row.IPV6 -and $Row.IPV6 -ne '-') { $line += " | доп. v6 $($Row.IPV6)" }
     Write-Host $line -ForegroundColor $color
     if ($Row.Fails) { Write-Host "         $($Row.Fails)" -ForegroundColor DarkGray }
 }
@@ -1131,9 +1270,14 @@ function Start-Monitor([int]$Minutes = 0) {
         $sessionRows = [System.Collections.Generic.List[object]]::new()
         $monitorStart = Get-Date
         $dailyDay = (Get-Date).Date
+        $lastCycleAt = $null
+        $resumeGapSec = [Math]::Max(60, $IntervalSec * 4)
         if ($canReadKeys) { [Console]::TreatControlCAsInput = $true }
         while ($true) {
             $loopSw = [Diagnostics.Stopwatch]::StartNew()
+            # циклы идут каждые $IntervalSec; большой разрыв = ПК спал (во сне скрипт не выполняется)
+            if ($lastCycleAt -and ($gapSec = ((Get-Date) - $lastCycleAt).TotalSeconds) -gt $resumeGapSec) { Reset-AfterResume $ctx $gapSec }
+            $lastCycleAt = Get-Date
             if ((Get-Date).Date -ne $dailyDay) {
                 # раз в сутки: чистка и свежий список CM (Steam перераспределяет нагрузку)
                 Invoke-Cleanup $Retention
@@ -1152,7 +1296,8 @@ function Start-Monitor([int]$Minutes = 0) {
             Save-CycleRow $result.Row
             $sessionRows.Add($result.Row)
             Write-CycleLine $result.Row
-            Update-State $ctx $result
+            $quiet = $ctx.Notifier -and ($ctx.Cycle -le $ctx.QuietUntil -or (Test-SessionLocked))
+            Update-State $ctx $result $quiet
             if ($snapshot -and (Complete-Snapshot $snapshot)) {
                 Write-NetEvent "SNAPSHOT готов: $($snapshot.Dir)" 'DarkGray'
                 $snapshot = $null
@@ -1199,11 +1344,38 @@ function Get-Incidents($Rows, [int]$GapSec) {
     return , $incidents.ToArray()
 }
 
+function Show-Ipv6Report($Rows) {
+    # Раздел отчёта про IPv6: на вердикт не влияет, но видно, как он себя вёл и когда мог мешать
+    $states = @($Rows | ForEach-Object { Get-Ipv6State $_ } | Where-Object { $_ })
+    if (-not $states.Count) { return }
+    Write-Host "`nIPv6 (дополнительно, на вердикт и уведомления не влияет):" -ForegroundColor Cyan
+    foreach ($grp in $states | Group-Object | Sort-Object Count -Descending) {
+        $color = switch ($grp.Name) { 'OK' { 'Green' } 'NO_ADDR' { 'Gray' } default { 'Yellow' } }
+        Write-Host ('  {0,-8} {1,6:P1}  {2}' -f $grp.Name, ($grp.Count / $states.Count), $Ipv6Help[$grp.Name]) -ForegroundColor $color
+    }
+    # периоды DOWN - единственные, когда IPv6 реально может мешать
+    $v6Rows = @($Rows | ForEach-Object {
+        $state = Get-Ipv6State $_
+        [pscustomobject]@{ Ts = $_.Ts; Verdict = $(if ($state -in 'DOWN', 'PARTIAL') { "IPV6_$state" } else { 'OK' }); Fails = '' }
+    })
+    $periods = Get-Incidents $v6Rows ([Math]::Max(60, $IntervalSec * 4))
+    $periods = @($periods | Where-Object Verdict -NE 'NO_DATA')
+    $addrChanges = 0
+    for ($idx = 1; $idx -lt $states.Count; $idx++) {
+        if (($states[$idx] -eq 'NO_ADDR') -ne ($states[$idx - 1] -eq 'NO_ADDR')) { $addrChanges++ }
+    }
+    Write-Host "  Глобальный IPv6-адрес появлялся/пропадал: $addrChanges раз; периодов, когда адрес был, а IPv6 не работал: $($periods.Count)"
+    foreach ($period in $periods | Select-Object -Last 20) {
+        Write-Host ('    {0:MM-dd HH:mm:ss} - {1:HH:mm:ss}  {2,10}  {3}' -f $period.Start, $period.End, ($period.End - $period.Start).ToString('d\.hh\:mm\:ss'), $period.Verdict) -ForegroundColor Yellow
+    }
+}
+
 function Show-Report([datetime]$From, [switch]$Brief) {
     $rows = @(Get-ChildItem $OutDir -Filter 'cycles_*.csv' | Sort-Object Name | ForEach-Object { Import-Csv $_.FullName } |
         ForEach-Object { $_ | Add-Member -NotePropertyName Ts -NotePropertyValue ([datetime]::ParseExact($_.Time, 'yyyy-MM-dd HH:mm:ss', $null)) -PassThru } |
         Where-Object { $_.Ts -ge $From } | Sort-Object Ts)
     if (-not $rows.Count) { Write-Host "Нет данных мониторинга с $From в $OutDir"; return }
+    foreach ($row in $rows) { $row.Verdict = ConvertTo-MainVerdict $row.Verdict }
 
     $incidents = Get-Incidents $rows ([Math]::Max(60, $IntervalSec * 4))
     $stats = @{}
@@ -1226,11 +1398,13 @@ function Show-Report([datetime]$From, [switch]$Brief) {
         Write-Host ('  {0:MM-dd HH:mm:ss} - {1:HH:mm:ss}  {2,10}  {3,-24} {4}' -f $_.Start, $_.End, $dur.ToString('d\.hh\:mm\:ss'), $_.Verdict, $_.Sample) -ForegroundColor $color
     }
 
-    Write-Host "`nСобытия монитора (линк, маршрут, внешний IP, старт/стоп):" -ForegroundColor Cyan
+    Show-Ipv6Report $rows
+
+    Write-Host "`nСобытия монитора (линк, маршрут, внешний IP, сон, старт/стоп):" -ForegroundColor Cyan
     if (Test-Path $EventsFile) {
         Get-Content $EventsFile | Where-Object {
             $_ -match '^(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)' -and [datetime]::ParseExact($Matches[1], 'yyyy-MM-dd HH:mm:ss', $null) -ge $From -and
-            $_ -match '^\S+ \S+ (LINK|ROUTE_CHANGE|ROUTE|PUBLIC_IP|START|CHECK|STOP|WAIT|PROBE)\b'
+            $_ -match '^\S+ \S+ (LINK|ROUTE_CHANGE|ROUTE|PUBLIC_IP|START|CHECK|STOP|WAIT|PROBE|RESUME)\b'
         } | ForEach-Object { "  $_" } | Write-Host
     }
 

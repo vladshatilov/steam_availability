@@ -113,9 +113,16 @@ Describe 'Get-Verdict' {
         (Get-Verdict -Checks (Set-Failed (New-HealthyChecks) 'STEAM_HTTP')).Verdict | Should -Be 'STEAM_WEB'
     }
 
-    It 'IPv6 лежит при живом IPv4 -> IPV6' {
-        $checks = @(New-HealthyChecks) + @(New-TestCheck 'IPV6' '2001:4860:4860::8888' $false)
-        (Get-Verdict -Checks $checks).Verdict | Should -Be 'IPV6'
+    It 'IPv6 лежит при живом IPv4 -> OK: IPv6 дополнительный, в вердикт не входит' {
+        $checks = @(New-HealthyChecks) + @(New-TestCheck 'IPV6' '2001:4860:4860::8888' $false) + @(New-TestCheck 'IPV6' '2606:4700:4700::1111' $false)
+        $judged = Get-Verdict -Checks $checks -PrevUnexplained @('IPV6|2001:4860:4860::8888')
+        $judged.Verdict | Should -Be 'OK'
+        $judged.Unexplained | Should -BeNullOrEmpty
+    }
+
+    It 'IPv6 + одиночный сбой другой проверки -> не LOSS' {
+        $checks = @(Set-Failed (New-HealthyChecks) 'INTL_PING' 'timedout' '8.8.8.8') + @(New-TestCheck 'IPV6' '2001:4860:4860::8888' $false)
+        (Get-Verdict -Checks $checks).Verdict | Should -Be 'OK'
     }
 
     Context 'шум: LOSS' {
@@ -146,6 +153,70 @@ Describe 'Get-Verdict' {
             $judged.Verdict | Should -Be 'STEAM_CM'
             $judged.Unexplained | Should -BeNullOrEmpty
         }
+    }
+}
+
+Describe 'Get-Ipv6State' {
+    It 'все ping прошли -> OK' {
+        Get-Ipv6State ([pscustomobject]@{ IPV6 = '2/2 31ms'; Fails = '' }) | Should -Be 'OK'
+    }
+
+    It 'нет глобального адреса -> NO_ADDR' {
+        Get-Ipv6State ([pscustomobject]@{ IPV6 = 'noaddr'; Fails = '' }) | Should -Be 'NO_ADDR'
+    }
+
+    It 'старые данные: destinationscopemismatch -> NO_ADDR, а не DOWN' {
+        $row = [pscustomobject]@{ IPV6 = '0/2'; Fails = 'IPV6:2001:4860:4860::8888=destinationscopemismatch; IPV6:2606:4700:4700::1111=destinationscopemismatch' }
+        Get-Ipv6State $row | Should -Be 'NO_ADDR'
+    }
+
+    It 'адрес есть, ping не прошёл -> DOWN' {
+        Get-Ipv6State ([pscustomobject]@{ IPV6 = '0/2'; Fails = 'IPV6:2001:4860:4860::8888=timedout' }) | Should -Be 'DOWN'
+    }
+
+    It 'не проверялся -> пусто' {
+        Get-Ipv6State ([pscustomobject]@{ IPV6 = '-'; Fails = '' }) | Should -Be ''
+    }
+}
+
+Describe 'ConvertTo-MainVerdict' {
+    It 'убирает IPV6 из вердиктов старых версий' {
+        ConvertTo-MainVerdict 'IPV6' | Should -Be 'OK'
+        ConvertTo-MainVerdict 'CF_THROTTLE+IPV6+LOSS' | Should -Be 'CF_THROTTLE+LOSS'
+        ConvertTo-MainVerdict 'STEAM_CM' | Should -Be 'STEAM_CM'
+    }
+}
+
+Describe 'Update-Notification' {
+    BeforeEach {
+        Mock Send-Notification { }
+        Mock Clear-Notifications { }
+        Mock Write-Host { }
+        $script:Ctx = [pscustomobject]@{ BadStreak = 0; BadSince = ''; NotifiedVerdict = ''; Notifier = 'icon'; Quiet = $false }
+        $script:Clock = [datetime]'2026-11-30 10:00:00'
+        function Step([string]$Verdict, [bool]$Quiet = $false) {
+            $script:Clock = $script:Clock.AddSeconds(15)
+            Update-Notification $script:Ctx ([pscustomobject]@{ Time = '{0:yyyy-MM-dd HH:mm:ss}' -f $script:Clock; Verdict = $Verdict }) $Quiet
+        }
+    }
+
+    It 'без блокировки: уведомление о сбое и о восстановлении' {
+        Step 'PROVIDER_EDGE'; Step 'PROVIDER_EDGE'; Step 'OK'
+        Should -Invoke Send-Notification -Times 2 -Exactly
+    }
+
+    It 'сбой и восстановление при заблокированном экране -> после разблокировки ничего не показывается' {
+        Step 'PROVIDER_EDGE' $true; Step 'PROVIDER_EDGE' $true; Step 'OK' $true
+        Step 'PROVIDER_EDGE' $true; Step 'PROVIDER_EDGE' $true; Step 'OK' $true
+        Step 'OK'
+        Should -Invoke Send-Notification -Times 0 -Exactly
+        Should -Invoke Clear-Notifications -Times 1 -Exactly
+    }
+
+    It 'сбой идёт в момент разблокировки -> ровно одно уведомление "сейчас ..."' {
+        Step 'PROVIDER_EDGE' $true; Step 'PROVIDER_EDGE' $true; Step 'PROVIDER_EDGE' $true
+        Step 'PROVIDER_EDGE'; Step 'PROVIDER_EDGE'
+        Should -Invoke Send-Notification -Times 1 -Exactly -ParameterFilter { $Title -eq 'netmon: сейчас PROVIDER_EDGE' }
     }
 }
 
