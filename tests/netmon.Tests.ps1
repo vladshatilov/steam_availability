@@ -187,6 +187,153 @@ Describe 'ConvertTo-MainVerdict' {
     }
 }
 
+Describe 'Get-VerdictClass' {
+    It 'классы вердиктов' {
+        Get-VerdictClass 'OK' | Should -Be 'OK'
+        Get-VerdictClass 'LOSS' | Should -Be 'LOSS'
+        Get-VerdictClass 'CF_THROTTLE+LOSS' | Should -Be 'SOFT'
+        Get-VerdictClass 'STEAM_CM' | Should -Be 'SOFT'
+        Get-VerdictClass 'PROVIDER_EDGE' | Should -Be 'HARD'
+    }
+}
+
+Describe 'История: Get-DayStats / Update-History' {
+    BeforeAll {
+        function New-CycleRow([datetime]$Ts, [string]$Verdict = 'OK', [string]$Ipv6 = '2/2 30ms') {
+            [pscustomobject]@{
+                Time = $Ts.ToString('yyyy-MM-dd HH:mm:ss'); Ts = $Ts; Verdict = $Verdict; Fails = $(if ($Verdict -eq 'OK') { '' } else { 'X:y=timeout' })
+                GW = '1/1 1ms'; ISP = '1/1 3ms'; DNS = '4/4 10ms'; RU_PING = '2/2 6ms'; RU_HTTP = '2/2 50ms'; INTL_PING = '3/3 30ms'
+                INTL_HTTP = '2/2 90ms'; CF_HTTP = $(if ($Verdict -like 'CF_*') { '0/2' } else { '2/2 90ms' }); CF_BIG = '-'
+                STEAM_HTTP = '3/3 400ms'; STEAM_CM = '5/5 60ms'; IPV6 = $Ipv6
+            }
+        }
+        # 10:00-10:59:45 каждые 15 с, сбой CF_DOWN 10:10:00-10:11:00 (4 цикла), дыра 11:00-12:00, ещё 10 минут OK
+        $script:Day = [datetime]'2026-11-20'
+        $script:Rows = @(
+            for ($sec = 0; $sec -lt 3600; $sec += 15) {
+                $ts = $script:Day.AddHours(10).AddSeconds($sec)
+                $verdict = if ($sec -ge 600 -and $sec -lt 660) { 'CF_DOWN' } else { 'OK' }
+                New-CycleRow $ts $verdict $(if ($sec -lt 1800) { '2/2 30ms' } else { 'noaddr' })
+            }
+            for ($sec = 0; $sec -lt 600; $sec += 15) { New-CycleRow ($script:Day.AddHours(12).AddSeconds($sec)) }
+        )
+        Add-RowWeights $script:Rows 60
+        $script:Stats = Get-DayStats $script:Rows 60
+    }
+
+    It 'daily: время мониторинга, доступность, минуты сбоя' {
+        $daily = $script:Stats.Daily
+        $daily.Date | Should -Be '2026-11-20'
+        [double]$daily.MonitoredMin | Should -Be 70
+        [double]$daily.SoftMin | Should -Be 1
+        [double]$daily.UptimePct | Should -Be 98.6
+        $daily.Incidents | Should -Be 1
+        $daily.TopProblem | Should -Be 'CF_DOWN'
+        [double]$daily.V6_OK | Should -BeGreaterThan 40
+        [double]$daily.V6_NO_ADDR | Should -BeGreaterThan 40
+    }
+
+    It 'числа записываются с точкой, независимо от языка Windows' {
+        $script:Stats.Daily.UptimePct | Should -Be '98.6'
+    }
+
+    It 'инцидент с началом, концом и длительностью' {
+        $script:Stats.Incidents | Should -HaveCount 1
+        $script:Stats.Incidents[0].Start | Should -Be '2026-11-20 10:10:00'
+        $script:Stats.Incidents[0].End | Should -Be '2026-11-20 10:11:00'
+        $script:Stats.Incidents[0].DurationSec | Should -Be 60
+        $script:Stats.Incidents[0].Class | Should -Be 'SOFT'
+    }
+
+    It 'дыра в данных делит работу монитора на два периода' {
+        $script:Stats.Spans | Should -HaveCount 2
+        $script:Stats.Spans[0].End | Should -Be '2026-11-20 11:00:00'
+        $script:Stats.Spans[1].Start | Should -Be '2026-11-20 12:00:00'
+    }
+
+    It 'hourly: строки по часам с днём недели' {
+        @($script:Stats.Hourly.Hour) | Should -Be @(10, 12)
+        $script:Stats.Hourly[0].Weekday | Should -Be 5      # 20.11.2026 - пятница
+        [double]$script:Stats.Hourly[0].SoftMin | Should -Be 1
+    }
+
+    It 'Update-History сохраняет прошедший день один раз и не трогает сегодняшний' {
+        # отдельный процесс со своей папкой данных: так же, как скрипт запускается на самом деле
+        $dir = Join-Path $script:TestOut 'hist-case'
+        New-Item -ItemType Directory -Force -Path $dir | Out-Null
+        $script:Rows | Select-Object * -ExcludeProperty Ts, Sec | Export-Csv (Join-Path $dir 'cycles_20261120.csv') -NoTypeInformation -Encoding utf8
+        $today = Get-Date
+        @(New-CycleRow $today) | Select-Object * -ExcludeProperty Ts | Export-Csv (Join-Path $dir ('cycles_{0:yyyyMMdd}.csv' -f $today)) -NoTypeInformation -Encoding utf8
+        $script = Join-Path $PSScriptRoot '..\netmon.ps1'
+        $probe = ". '$script' -OutDir '$dir'; Update-History; Update-History; (Get-History ([datetime]'2026-11-01')).Daily.Date -join ','"
+        $dates = pwsh -NoProfile -Command $probe 6>$null | Select-Object -Last 1
+
+        @(Import-Csv (Join-Path $dir 'history\daily.csv')).Date | Should -Be @('2026-11-20')
+        @(Import-Csv (Join-Path $dir 'history\incidents.csv')) | Should -HaveCount 1
+        # сегодняшний день в отчёт попадает на лету, но в history\ не пишется
+        $dates -split ',' | Should -Contain $today.ToString('yyyy-MM-dd')
+    }
+
+    It 'HTML-отчёт: данные подставлены в шаблон, метки не осталось' {
+        $dir = Join-Path $script:TestOut 'hist-case'
+        $script = Join-Path $PSScriptRoot '..\netmon.ps1'
+        $path = pwsh -NoProfile -Command ". '$script' -OutDir '$dir'; Save-HtmlReport 3650" 6>$null | Select-Object -Last 1
+        $html = Get-Content $path -Raw
+        $html | Should -Not -Match '__NETMON_DATA__'
+        $json = [regex]::Match($html, '(?s)<script id="netmon-data" type="application/json">(.*?)</script>').Groups[1].Value
+        $data = $json | ConvertFrom-Json
+        @($data.daily) | Should -HaveCount 2
+        @($data.incidents)[0].Verdict | Should -Be 'CF_DOWN'
+    }
+}
+
+Describe 'Трей и автозапуск' {
+    It 'ярлык автозапуска: pwsh -Mode Tray, без conhost (его .lnk режет защита Windows)' {
+        $arguments = Get-AutostartArgs
+        $arguments | Should -Match '-Mode Tray'
+        $arguments | Should -Match '-WindowStyle Hidden'
+        $arguments | Should -Not -Match 'conhost'
+        $arguments | Should -Match '-OutDir'      # в тестах папка данных не стандартная
+    }
+
+    It 'меню трея отвечает сразу, даже когда основной поток занят' {
+        $trayUi = New-TrayIcon
+        try {
+            $trayUi.SetStartupStep('тест')
+            $latency = $trayUi.MeasureLatencyAsync(300)
+            Start-Sleep -Seconds 2          # основной поток "занят", как tracert на запуске
+            $latency.Result | Should -BeLessThan 200
+            $trayUi.Commands.Enqueue('exit')
+            $command = $null
+            $trayUi.Commands.TryDequeue([ref]$command) | Should -BeTrue
+            $command | Should -Be 'exit'
+        } finally {
+            $trayUi.Dispose()
+        }
+    }
+
+    It 'пауза и возобновление из меню прерывают ожидание, выход завершает его' {
+        $trayUi = New-TrayIcon
+        $script:TrayUi = $trayUi
+        try {
+            $trayUi.Commands.Enqueue('pause')
+            $watch = [Diagnostics.Stopwatch]::StartNew()
+            Wait-OrQuit 5000 $false | Should -BeFalse          # не выход, но ждать 5 с не стали
+            $watch.ElapsedMilliseconds | Should -BeLessThan 1000
+            $script:TrayPaused | Should -BeTrue
+            $trayUi.Commands.Enqueue('resume')
+            Wait-OrQuit 5000 $false | Should -BeFalse
+            $script:TrayPaused | Should -BeFalse
+            $trayUi.Commands.Enqueue('exit')
+            Wait-OrQuit 5000 $false | Should -BeTrue
+        } finally {
+            $script:TrayStopRequested = $false
+            $script:TrayUi = $null
+            $trayUi.Dispose()
+        }
+    }
+}
+
 Describe 'Update-Notification' {
     BeforeEach {
         Mock Send-Notification { }

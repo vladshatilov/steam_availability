@@ -1,0 +1,580 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>netmon: отчёт</title>
+<!-- Шаблон HTML-отчёта netmon. netmon.ps1 подставляет данные вместо метки в <script id="netmon-data"> -->
+<style>
+:root {
+  color-scheme: light;
+  --page: #f9f9f9;
+  --surface: #ffffff;
+  --text: #191919;
+  --text2: #666666;
+  --grid: #e7e7e7;
+  --axis: #c2c2c2;
+  --border: rgba(11, 11, 11, 0.10);
+  --ok: #0aac23;
+  --ok-tint: rgba(10, 172, 35, 0.30);
+  --loss: #fbb315;
+  --soft: #f18a59;
+  --hard: #dc3c3d;
+  --neutral: #9c9c9c;
+  --nodata: #ececec;
+  --nodata-stripe: #e0e0e0;
+  --good-text: #006c10;
+  --heat-0: #f1f1f1;
+  --heat-1: #cce3fd;
+  --heat-2: #84b9f3;
+  --heat-3: #338ced;
+  --heat-4: #1b64be;
+  --heat-5: #0e3d7e;
+  --chip: #f1f1f1;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    color-scheme: dark;
+    --page: #0b0b0b;
+    --surface: #191919;
+    --text: #efefef;
+    --text2: #9c9c9c;
+    --grid: #303030;
+    --axis: #474747;
+    --border: rgba(255, 255, 255, 0.10);
+    --ok-tint: rgba(10, 172, 35, 0.40);
+    --nodata: #222222;
+    --nodata-stripe: #2b2b2b;
+    --good-text: #53c556;
+    --heat-0: #262626;
+    --heat-1: #0f4a96;
+    --heat-2: #1b64be;
+    --heat-3: #338ced;
+    --heat-4: #84b9f3;
+    --heat-5: #cce3fd;
+    --chip: #262626;
+  }
+}
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --page: #0b0b0b;
+  --surface: #191919;
+  --text: #efefef;
+  --text2: #9c9c9c;
+  --grid: #303030;
+  --axis: #474747;
+  --border: rgba(255, 255, 255, 0.10);
+  --ok-tint: rgba(10, 172, 35, 0.40);
+  --nodata: #222222;
+  --nodata-stripe: #2b2b2b;
+  --good-text: #53c556;
+  --heat-0: #262626;
+  --heat-1: #0f4a96;
+  --heat-2: #1b64be;
+  --heat-3: #338ced;
+  --heat-4: #84b9f3;
+  --heat-5: #cce3fd;
+  --chip: #262626;
+}
+* { box-sizing: border-box; }
+body {
+  margin: 0;
+  background: var(--page);
+  color: var(--text);
+  font: 14px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif;
+}
+main { max-width: 1180px; margin: 0 auto; padding: 24px 16px 48px; }
+h1 { font-size: 22px; margin: 0 0 4px; }
+h2 { font-size: 17px; margin: 0 0 4px; }
+.sub { color: var(--text2); margin: 0 0 12px; }
+section.card {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 16px;
+  margin-top: 16px;
+}
+.tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 12px; margin-top: 16px; }
+.tile { background: var(--surface); border: 1px solid var(--border); border-radius: 10px; padding: 12px 14px; }
+.tile .label { color: var(--text2); font-size: 12px; }
+.tile .value { font-size: 24px; font-weight: 600; margin-top: 2px; }
+.tile .note { color: var(--text2); font-size: 12px; margin-top: 2px; }
+.badge {
+  display: inline-flex; align-items: center; gap: 6px;
+  padding: 1px 8px; border-radius: 999px; background: var(--chip); font-size: 12px; white-space: nowrap;
+}
+.dot { width: 10px; height: 10px; border-radius: 50%; display: inline-block; flex: none; }
+.dot.OK { background: var(--ok); } .dot.LOSS { background: var(--loss); }
+.dot.SOFT { background: var(--soft); } .dot.HARD { background: var(--hard); }
+.dot.NO_DATA { background: var(--nodata-stripe); border: 1px solid var(--axis); }
+.legend { display: flex; flex-wrap: wrap; gap: 6px 16px; color: var(--text2); font-size: 12px; margin: 8px 0 12px; }
+.legend span { display: inline-flex; align-items: center; gap: 6px; }
+.muted { color: var(--text2); }
+.mono { font-family: ui-monospace, Consolas, monospace; font-size: 12px; }
+
+/* лента времени */
+.tl-axis, .tl-row { display: grid; grid-template-columns: 76px 1fr; align-items: center; gap: 8px; }
+.tl-axis .ticks { position: relative; height: 16px; color: var(--text2); font-size: 11px; font-variant-numeric: tabular-nums; }
+.tl-axis .ticks span { position: absolute; transform: translateX(-50%); }
+.tl-axis .ticks span:first-child { transform: none; }
+.tl-axis .ticks span:last-child { transform: translateX(-100%); }
+.tl-row { margin-top: 4px; cursor: pointer; }
+.tl-row .day { color: var(--text2); font-size: 12px; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.tl-row.weekend .day { color: var(--text); }
+.track {
+  position: relative; height: 18px; border-radius: 4px; overflow: hidden;
+  background: repeating-linear-gradient(135deg, var(--nodata) 0 4px, var(--nodata-stripe) 4px 8px);
+}
+.track .grid { position: absolute; top: 0; bottom: 0; width: 1px; background: var(--surface); opacity: .7; }
+.seg { position: absolute; top: 0; bottom: 0; min-width: 2px; }
+.seg.span { background: var(--ok-tint); }
+.seg.LOSS { background: var(--loss); } .seg.SOFT { background: var(--soft); } .seg.HARD { background: var(--hard); }
+.tl-row:hover .track { outline: 1px solid var(--axis); }
+
+/* столбики по дням */
+.bars { display: flex; align-items: flex-end; gap: 2px; height: 180px; border-bottom: 1px solid var(--axis); position: relative; }
+.bars .gridline { position: absolute; left: 0; right: 0; border-top: 1px solid var(--grid); }
+.bars .gridline span { position: absolute; z-index: 2; right: 0; top: -15px; font-size: 11px; color: var(--text2); background: var(--surface); padding-left: 4px; }
+.bar { flex: 1 1 0; display: flex; flex-direction: column-reverse; gap: 2px; height: 100%; justify-content: flex-start; position: relative; z-index: 1; min-width: 4px; }
+.bar > div { border-radius: 0; }
+.bar > div:last-child { border-radius: 4px 4px 0 0; }
+.bar .HARD { background: var(--hard); } .bar .SOFT { background: var(--soft); } .bar .LOSS { background: var(--loss); }
+.bar .OK6 { background: var(--ok); } .bar .NA6 { background: var(--neutral); } .bar .DOWN6 { background: var(--soft); } .bar .PART6 { background: var(--loss); }
+.bar:hover { background: var(--grid); border-radius: 4px 4px 0 0; }
+.xlabels { display: flex; gap: 2px; margin-top: 4px; }
+.xlabels span { flex: 1 1 0; text-align: center; font-size: 11px; color: var(--text2); min-width: 4px; overflow: hidden; white-space: nowrap; font-variant-numeric: tabular-nums; }
+
+/* тепловая карта */
+.heat { display: grid; grid-template-columns: 44px repeat(24, minmax(0, 1fr)); gap: 2px; }
+.heat .hl { font-size: 11px; color: var(--text2); text-align: center; font-variant-numeric: tabular-nums; }
+.heat .rl { font-size: 12px; color: var(--text2); align-self: center; }
+.heat .cell { height: 22px; border-radius: 3px; background: var(--heat-0); }
+.heat .cell.empty { background: repeating-linear-gradient(135deg, var(--nodata) 0 3px, var(--nodata-stripe) 3px 6px); }
+.heat .cell.l1 { background: var(--heat-1); } .heat .cell.l2 { background: var(--heat-2); } .heat .cell.l3 { background: var(--heat-3); }
+.heat .cell.l4 { background: var(--heat-4); } .heat .cell.l5 { background: var(--heat-5); }
+.heat .sep { grid-column: 1 / -1; height: 4px; }
+.scale { display: flex; align-items: center; gap: 4px; font-size: 11px; color: var(--text2); margin-top: 10px; flex-wrap: wrap; }
+.scale i { width: 22px; height: 12px; border-radius: 3px; display: inline-block; }
+
+/* таблицы */
+.table-wrap { overflow-x: auto; }
+table { border-collapse: collapse; width: 100%; font-size: 13px; }
+th, td { text-align: left; padding: 6px 8px; border-bottom: 1px solid var(--grid); vertical-align: top; }
+th { color: var(--text2); font-weight: 500; font-size: 12px; white-space: nowrap; }
+td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
+td.nowrap { white-space: nowrap; font-variant-numeric: tabular-nums; }
+td.sample { max-width: 460px; overflow-wrap: anywhere; color: var(--text2); }
+.pct { display: inline-flex; align-items: center; gap: 4px; }
+.filters { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin: 8px 0 12px; }
+.chip {
+  display: inline-flex; align-items: center; gap: 6px; padding: 4px 10px; border-radius: 999px;
+  border: 1px solid var(--border); background: var(--surface); color: var(--text); cursor: pointer; font: inherit; font-size: 13px;
+}
+.chip[aria-pressed="true"] { background: var(--chip); border-color: var(--axis); font-weight: 600; }
+.chip[aria-pressed="false"] { color: var(--text2); }
+.chip[aria-pressed="false"] .dot { opacity: .35; }
+input[type="search"] {
+  font: inherit; padding: 5px 10px; border-radius: 8px; border: 1px solid var(--border);
+  background: var(--surface); color: var(--text); min-width: 200px; flex: 1 1 200px; max-width: 360px;
+}
+dl.help { display: grid; grid-template-columns: max-content 1fr; gap: 6px 16px; margin: 0; }
+dl.help dt { font-family: ui-monospace, Consolas, monospace; font-size: 12px; }
+dl.help dd { margin: 0; color: var(--text2); }
+.insight { margin: 10px 0 0; }
+#tip {
+  position: fixed; z-index: 10; pointer-events: none; max-width: 360px;
+  background: var(--surface); color: var(--text); border: 1px solid var(--border); border-radius: 8px;
+  box-shadow: 0 4px 16px rgba(0, 0, 0, .18); padding: 8px 10px; font-size: 12px; display: none;
+}
+#tip b { font-weight: 600; }
+@media (max-width: 640px) {
+  .tl-axis, .tl-row { grid-template-columns: 52px 1fr; }
+  .heat { grid-template-columns: 30px repeat(24, minmax(0, 1fr)); gap: 1px; }
+  .heat .hl:nth-child(odd) { visibility: hidden; }
+  dl.help { grid-template-columns: 1fr; }
+}
+</style>
+</head>
+<body>
+<main>
+  <h1>netmon: отчёт о сети</h1>
+  <p class="sub" id="subtitle"></p>
+
+  <div class="tiles" id="tiles"></div>
+
+  <section class="card" id="timeline-card">
+    <h2>Лента времени</h2>
+    <p class="sub">Каждая строка - сутки. Наведите на отрезок, чтобы увидеть подробности; щелчок по дню показывает его сбои в таблице ниже.</p>
+    <div class="legend" id="tl-legend"></div>
+    <div id="timeline"></div>
+  </section>
+
+  <section class="card">
+    <h2>Сбои по дням</h2>
+    <p class="sub">Сколько минут в день была проблема. Потери (LOSS) - короткие одиночные сбои отдельных проверок, не полный отказ.</p>
+    <div class="legend" id="daily-legend"></div>
+    <div id="daily-chart"></div>
+  </section>
+
+  <section class="card">
+    <h2>Когда чаще ломается</h2>
+    <p class="sub">Доля времени со сбоями (сеть, провайдер, Cloudflare, Steam; без потерь LOSS) по дням недели и часам. Учитывается только время, когда мониторинг работал.</p>
+    <div id="heatmap"></div>
+    <p class="insight" id="heat-insight"></p>
+  </section>
+
+  <section class="card">
+    <h2>Типы сбоев</h2>
+    <div class="table-wrap"><table id="types"></table></div>
+  </section>
+
+  <section class="card">
+    <h2>Доступность участков по дням</h2>
+    <p class="sub">Доля успешных проверок. Наведите на заголовок колонки, чтобы увидеть, что проверяется.</p>
+    <div class="table-wrap"><table id="cats"></table></div>
+  </section>
+
+  <section class="card" id="ipv6-card">
+    <h2>IPv6 (дополнительно)</h2>
+    <p class="sub">На вердикт и уведомления не влияет. Показывает, как у вас ведёт себя IPv6.</p>
+    <div class="legend" id="ipv6-legend"></div>
+    <div id="ipv6-chart"></div>
+  </section>
+
+  <section class="card">
+    <h2>Инциденты</h2>
+    <div class="filters" id="inc-filters"></div>
+    <div class="table-wrap"><table id="incidents"></table></div>
+    <p class="muted" id="inc-count"></p>
+  </section>
+
+  <section class="card">
+    <h2>События мониторинга</h2>
+    <p class="sub">Старт и остановка, выход из сна, линк, смена маршрута и внешнего IP. Хранятся столько же, сколько сырые данные.</p>
+    <div class="table-wrap"><table id="events"></table></div>
+  </section>
+
+  <section class="card">
+    <h2>Справочник вердиктов</h2>
+    <dl class="help" id="help"></dl>
+  </section>
+</main>
+<div id="tip" role="tooltip"></div>
+
+<script id="netmon-data" type="application/json">__NETMON_DATA__</script>
+<script>
+(function () {
+  'use strict';
+  const data = JSON.parse(document.getElementById('netmon-data').textContent);
+  const arr = (value) => (Array.isArray(value) ? value : value ? [value] : []);
+  const daily = arr(data.daily), hourly = arr(data.hourly), incidents = arr(data.incidents);
+  const spans = arr(data.spans), events = arr(data.events);
+
+  const CLASS_LABEL = { OK: 'Норма', LOSS: 'Потери (LOSS)', SOFT: 'Cloudflare / Steam', HARD: 'Сеть / провайдер', NO_DATA: 'Нет данных' };
+  const WEEKDAYS = ['Пн', 'Вт', 'Ср', 'Чт', 'Пт', 'Сб', 'Вс'];
+  const DAY_MS = 86400000;
+
+  const esc = (text) => String(text == null ? '' : text).replace(/[&<>"']/g, (ch) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[ch]));
+  const num = (value) => { const parsed = parseFloat(value); return Number.isFinite(parsed) ? parsed : 0; };
+  const parseTs = (text) => {
+    const match = /^(\d{4})-(\d\d)-(\d\d)(?: (\d\d):(\d\d):(\d\d))?/.exec(text || '');
+    return match ? new Date(+match[1], +match[2] - 1, +match[3], +(match[4] || 0), +(match[5] || 0), +(match[6] || 0)) : null;
+  };
+  const pad = (value) => String(value).padStart(2, '0');
+  const dayKey = (date) => `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`;
+  const hhmm = (date) => `${pad(date.getHours())}:${pad(date.getMinutes())}`;
+  const ddmm = (date) => `${pad(date.getDate())}.${pad(date.getMonth() + 1)}`;
+  const weekdayIdx = (date) => (date.getDay() + 6) % 7;
+  const fmtDur = (sec) => {
+    sec = Math.round(sec);
+    if (sec < 60) return `${sec} с`;
+    const min = Math.round(sec / 60);
+    if (min < 60) return `${min} мин`;
+    const hours = Math.floor(min / 60), rest = min % 60;
+    return rest ? `${hours} ч ${pad(rest)} мин` : `${hours} ч`;
+  };
+  const fmtPct = (value, digits = 1) => `${value.toFixed(digits).replace('.', ',')}%`;
+  const dot = (cls) => `<span class="dot ${cls}"></span>`;
+  const badge = (cls, text) => `<span class="badge">${dot(cls)}${esc(text || CLASS_LABEL[cls] || cls)}</span>`;
+  const verdictText = (verdict) => String(verdict || '').split('+').map((flag) => data.verdictHelp && data.verdictHelp[flag]
+    ? `<b>${esc(flag)}</b>: ${esc(data.verdictHelp[flag])}` : esc(flag)).join('<br>');
+
+  // ---------- подсказка ----------
+  const tip = document.getElementById('tip');
+  function moveTip(evt) {
+    const pad8 = 14;
+    let left = evt.clientX + pad8, top = evt.clientY + pad8;
+    const rect = tip.getBoundingClientRect();
+    if (left + rect.width > window.innerWidth - 8) left = evt.clientX - rect.width - pad8;
+    if (top + rect.height > window.innerHeight - 8) top = evt.clientY - rect.height - pad8;
+    tip.style.left = `${Math.max(8, left)}px`;
+    tip.style.top = `${Math.max(8, top)}px`;
+  }
+  document.addEventListener('pointerover', (evt) => {
+    const target = evt.target.closest('[data-tip]');
+    if (!target) return;
+    tip.innerHTML = target.getAttribute('data-tip');
+    tip.style.display = 'block';
+    moveTip(evt);
+  });
+  document.addEventListener('pointermove', (evt) => { if (tip.style.display === 'block') moveTip(evt); });
+  document.addEventListener('pointerout', (evt) => {
+    const target = evt.target.closest('[data-tip]');
+    if (target && !target.contains(evt.relatedTarget)) tip.style.display = 'none';
+  });
+  const tipAttr = (html) => `data-tip="${esc(html)}"`;
+
+  // ---------- период ----------
+  const fromDate = parseTs(data.from), toDate = parseTs(data.to);
+  const dayList = [];
+  for (let cur = new Date(fromDate); cur <= toDate; cur = new Date(cur.getFullYear(), cur.getMonth(), cur.getDate() + 1)) dayList.push(cur);
+  document.getElementById('subtitle').textContent =
+    `Период ${ddmm(fromDate)}.${fromDate.getFullYear()} - ${ddmm(toDate)}.${toDate.getFullYear()} (${data.period} дн.), сформирован ${data.generated}. Интервал проверок ${data.interval} с.`;
+
+  // ---------- плитки ----------
+  const totalMon = daily.reduce((sum, row) => sum + num(row.MonitoredMin), 0);
+  const upWeighted = totalMon ? daily.reduce((sum, row) => sum + num(row.UptimePct) * num(row.MonitoredMin), 0) / totalMon : 0;
+  const problemMin = daily.reduce((sum, row) => sum + num(row.HardMin) + num(row.SoftMin), 0);
+  const problems = incidents.filter((inc) => inc.Class === 'HARD' || inc.Class === 'SOFT');
+  const longest = problems.reduce((best, inc) => (num(inc.DurationSec) > num(best ? best.DurationSec : -1) ? inc : best), null);
+  const cur = data.current;
+  const tiles = [];
+  if (cur) {
+    tiles.push(`<div class="tile"><div class="label">Последняя проверка (${esc(cur.Time.slice(5, 16))})</div>
+      <div class="value">${badge(cur.Class, cur.Verdict)}</div>
+      <div class="note">${cur.Ipv6 ? `IPv6: ${esc(cur.Ipv6)}` : ''}</div></div>`);
+  }
+  tiles.push(`<div class="tile"><div class="label">Доступность за период</div><div class="value">${fmtPct(upWeighted, 2)}</div>
+    <div class="note">время без сбоев, пока мониторинг работал</div></div>`);
+  tiles.push(`<div class="tile"><div class="label">Время в сбоях</div><div class="value">${fmtDur(problemMin * 60)}</div>
+    <div class="note">сеть, провайдер, Cloudflare, Steam</div></div>`);
+  tiles.push(`<div class="tile"><div class="label">Сбоев</div><div class="value">${problems.length}</div>
+    <div class="note">${longest ? `самый долгий: ${fmtDur(num(longest.DurationSec))}, ${esc(longest.Verdict)}` : 'не было'}</div></div>`);
+  tiles.push(`<div class="tile"><div class="label">Мониторинг работал</div><div class="value">${fmtDur(totalMon * 60)}</div>
+    <div class="note">${fmtPct(100 * totalMon / (dayList.length * 1440), 0)} времени периода</div></div>`);
+  document.getElementById('tiles').innerHTML = tiles.join('');
+
+  // ---------- лента времени ----------
+  const legendHtml = (items) => items.map(([cls, text]) => `<span>${dot(cls)}${esc(text)}</span>`).join('');
+  document.getElementById('tl-legend').innerHTML =
+    `<span><span class="dot" style="background:var(--ok-tint)"></span>Норма</span>` +
+    legendHtml([['LOSS', CLASS_LABEL.LOSS], ['SOFT', CLASS_LABEL.SOFT], ['HARD', CLASS_LABEL.HARD], ['NO_DATA', 'Мониторинг не работал']]);
+
+  const spanObjs = spans.map((item) => ({ start: parseTs(item.Start), end: parseTs(item.End) })).filter((item) => item.start && item.end);
+  const incObjs = incidents.map((item) => ({ ...item, start: parseTs(item.Start), end: parseTs(item.End) })).filter((item) => item.start && item.end);
+  const segHtml = (start, end, dayStart, cls, tipHtml) => {
+    const left = Math.max(0, (start - dayStart) / DAY_MS), right = Math.min(1, (end - dayStart) / DAY_MS);
+    if (right <= left) return '';
+    return `<div class="seg ${cls}" style="left:${(left * 100).toFixed(3)}%;width:${((right - left) * 100).toFixed(3)}%" ${tipHtml ? tipAttr(tipHtml) : ''}></div>`;
+  };
+  const ticks = [0, 3, 6, 9, 12, 15, 18, 21, 24];
+  let tlHtml = `<div class="tl-axis"><div></div><div class="ticks">${ticks.map((hour) => `<span style="left:${hour / 24 * 100}%">${pad(hour % 24 === 0 && hour ? 24 : hour)}</span>`).join('')}</div></div>`;
+  for (const day of dayList.slice().reverse()) {
+    const dayStart = day.getTime(), dayEnd = dayStart + DAY_MS;
+    let segs = ticks.slice(1, -1).map((hour) => `<div class="grid" style="left:${hour / 24 * 100}%"></div>`).join('');
+    for (const span of spanObjs) {
+      if (span.end <= dayStart || span.start >= dayEnd) continue;
+      segs += segHtml(span.start, span.end, dayStart, 'span', `<b>Мониторинг работал</b><br>${hhmm(span.start)} - ${hhmm(span.end)}`);
+    }
+    for (const inc of incObjs) {
+      if (inc.end <= dayStart || inc.start >= dayEnd) continue;
+      const tipHtml = `${badge(inc.Class)} <b>${esc(inc.Verdict)}</b><br>${hhmm(inc.start)} - ${hhmm(inc.end)}, ${fmtDur(num(inc.DurationSec))}` +
+        `<br><br>${verdictText(inc.Verdict)}${inc.Sample ? `<br><br><span class="mono">${esc(inc.Sample.slice(0, 300))}</span>` : ''}`;
+      segs += segHtml(inc.start, inc.end, dayStart, inc.Class, tipHtml);
+    }
+    const wd = weekdayIdx(day);
+    tlHtml += `<div class="tl-row${wd >= 5 ? ' weekend' : ''}" data-day="${dayKey(day)}" title="Показать сбои этого дня в таблице">
+      <div class="day">${WEEKDAYS[wd]} ${ddmm(day)}</div><div class="track">${segs}</div></div>`;
+  }
+  const timeline = document.getElementById('timeline');
+  timeline.innerHTML = tlHtml;
+
+  // ---------- сбои по дням ----------
+  const dailyByDate = Object.fromEntries(daily.map((row) => [row.Date, row]));
+  document.getElementById('daily-legend').innerHTML = legendHtml([['HARD', CLASS_LABEL.HARD], ['SOFT', CLASS_LABEL.SOFT], ['LOSS', CLASS_LABEL.LOSS]]);
+  function barChart(container, days, stacksFor, maxValue, unit, tipFor) {
+    const niceMax = maxValue > 0 ? maxValue : 1;
+    const labelEvery = Math.max(1, Math.ceil(days.length / 15));
+    let html = '<div class="bars">';
+    for (const frac of [0.5, 1]) {
+      html += `<div class="gridline" style="bottom:${frac * 100}%"><span>${Math.round(niceMax * frac)}${unit}</span></div>`;
+    }
+    for (const day of days) {
+      const stacks = stacksFor(day).filter(([, value]) => value > 0);
+      const inner = stacks.map(([cls, value]) => `<div class="${cls}" style="height:${(value / niceMax * 100).toFixed(2)}%"></div>`).join('');
+      html += `<div class="bar" ${tipAttr(tipFor(day))}>${inner}</div>`;
+    }
+    html += '</div><div class="xlabels">';
+    days.forEach((day, idx) => { html += `<span>${idx % labelEvery === 0 ? ddmm(day) : ''}</span>`; });
+    container.innerHTML = `${html}</div>`;
+  }
+  const dayMinutes = (day) => {
+    const row = dailyByDate[dayKey(day)];
+    return row ? { hard: num(row.HardMin), soft: num(row.SoftMin), loss: num(row.LossMin), mon: num(row.MonitoredMin), row } : null;
+  };
+  const maxDaily = Math.max(0, ...dayList.map((day) => { const mins = dayMinutes(day); return mins ? mins.hard + mins.soft + mins.loss : 0; }));
+  barChart(document.getElementById('daily-chart'), dayList,
+    (day) => { const mins = dayMinutes(day); return mins ? [['HARD', mins.hard], ['SOFT', mins.soft], ['LOSS', mins.loss]] : []; },
+    Math.ceil(maxDaily / 5) * 5 || 5, ' мин',
+    (day) => {
+      const mins = dayMinutes(day);
+      if (!mins) return `<b>${WEEKDAYS[weekdayIdx(day)]} ${ddmm(day)}</b><br>мониторинг не работал`;
+      return `<b>${WEEKDAYS[weekdayIdx(day)]} ${ddmm(day)}</b><br>мониторинг: ${fmtDur(mins.mon * 60)}, доступность ${fmtPct(num(mins.row.UptimePct), 2)}` +
+        `<br>${dot('HARD')} сеть/провайдер: ${fmtDur(mins.hard * 60)}<br>${dot('SOFT')} Cloudflare/Steam: ${fmtDur(mins.soft * 60)}` +
+        `<br>${dot('LOSS')} потери: ${fmtDur(mins.loss * 60)}<br>сбоев: ${esc(mins.row.Incidents)}${mins.row.TopProblem ? `, чаще всего ${esc(mins.row.TopProblem)}` : ''}`;
+    });
+
+  // ---------- тепловая карта ----------
+  const buckets = Array.from({ length: 7 }, () => Array.from({ length: 24 }, () => ({ mon: 0, bad: 0, loss: 0, days: 0 })));
+  const hourTotals = Array.from({ length: 24 }, () => ({ mon: 0, bad: 0, loss: 0 }));
+  for (const row of hourly) {
+    const wd = num(row.Weekday) - 1, hour = num(row.Hour);
+    if (wd < 0 || wd > 6 || hour < 0 || hour > 23) continue;
+    const bucket = buckets[wd][hour];
+    bucket.mon += num(row.MonitoredMin); bucket.bad += num(row.HardMin) + num(row.SoftMin); bucket.loss += num(row.LossMin); bucket.days += 1;
+    hourTotals[hour].mon += num(row.MonitoredMin); hourTotals[hour].bad += num(row.HardMin) + num(row.SoftMin); hourTotals[hour].loss += num(row.LossMin);
+  }
+  const level = (share) => (share <= 0 ? 0 : share <= 0.01 ? 1 : share <= 0.03 ? 2 : share <= 0.07 ? 3 : share <= 0.15 ? 4 : 5);
+  const cellHtml = (bucket, title) => {
+    if (bucket.mon < 5) return `<div class="cell empty" ${tipAttr(`<b>${title}</b><br>мониторинг почти не работал`)}></div>`;
+    const share = bucket.bad / bucket.mon;
+    return `<div class="cell l${level(share)}" ${tipAttr(`<b>${title}</b><br>сбои ${fmtDur(bucket.bad * 60)} из ${fmtDur(bucket.mon * 60)} мониторинга (${fmtPct(share * 100)})` +
+      `<br>потери (LOSS): ${fmtDur(bucket.loss * 60)}${bucket.days ? `<br>дней в выборке: ${bucket.days}` : ''}`)}></div>`;
+  };
+  let heat = '<div class="heat"><div></div>';
+  for (let hour = 0; hour < 24; hour++) heat += `<div class="hl">${pad(hour)}</div>`;
+  for (let wd = 0; wd < 7; wd++) {
+    heat += `<div class="rl">${WEEKDAYS[wd]}</div>`;
+    for (let hour = 0; hour < 24; hour++) heat += cellHtml(buckets[wd][hour], `${WEEKDAYS[wd]}, ${pad(hour)}:00-${pad(hour + 1)}:00`);
+  }
+  heat += '<div class="sep"></div><div class="rl">Все</div>';
+  for (let hour = 0; hour < 24; hour++) heat += cellHtml(hourTotals[hour], `Все дни, ${pad(hour)}:00-${pad(hour + 1)}:00`);
+  heat += '</div><div class="scale">доля времени со сбоями: <i style="background:var(--heat-0)"></i>0 <i style="background:var(--heat-1)"></i>до 1% ' +
+    '<i style="background:var(--heat-2)"></i>до 3% <i style="background:var(--heat-3)"></i>до 7% <i style="background:var(--heat-4)"></i>до 15% ' +
+    '<i style="background:var(--heat-5)"></i>больше 15% <i class="" style="background:repeating-linear-gradient(135deg,var(--nodata) 0 3px,var(--nodata-stripe) 3px 6px)"></i>нет данных</div>';
+  document.getElementById('heatmap').innerHTML = heat;
+  const ranked = [];
+  buckets.forEach((row, wd) => row.forEach((bucket, hour) => { if (bucket.mon >= 30 && bucket.bad > 0) ranked.push({ wd, hour, share: bucket.bad / bucket.mon, bad: bucket.bad }); }));
+  ranked.sort((left, right) => right.share - left.share);
+  const worstHours = hourTotals.map((bucket, hour) => ({ hour, share: bucket.mon >= 30 ? bucket.bad / bucket.mon : 0 })).sort((left, right) => right.share - left.share);
+  document.getElementById('heat-insight').innerHTML = ranked.length
+    ? `Хуже всего: ${ranked.slice(0, 3).map((item) => `<b>${WEEKDAYS[item.wd]} ${pad(item.hour)}:00-${pad(item.hour + 1)}:00</b> (${fmtPct(item.share * 100)})`).join(', ')}.` +
+      (worstHours[0].share > 0 ? ` Если смотреть только на время суток: <b>${pad(worstHours[0].hour)}:00-${pad(worstHours[0].hour + 1)}:00</b> (${fmtPct(worstHours[0].share * 100)}).` : '') +
+      ' Чем больше дней мониторинга, тем надёжнее эта картина.'
+    : 'За период сбоев не было (или мониторинг работал слишком мало, чтобы делать выводы).';
+
+  // ---------- типы сбоев ----------
+  const byVerdict = new Map();
+  for (const inc of incidents) {
+    const entry = byVerdict.get(inc.Verdict) || { cls: inc.Class, count: 0, total: 0, max: 0, last: '' };
+    entry.count += 1; entry.total += num(inc.DurationSec); entry.max = Math.max(entry.max, num(inc.DurationSec));
+    if (inc.Start > entry.last) entry.last = inc.Start;
+    byVerdict.set(inc.Verdict, entry);
+  }
+  const typeRows = [...byVerdict.entries()].sort((left, right) => right[1].total - left[1].total);
+  document.getElementById('types').innerHTML = typeRows.length
+    ? `<thead><tr><th>Вердикт</th><th class="num">Сколько раз</th><th class="num">Всего</th><th class="num">Самый долгий</th><th class="num">Последний</th><th>Что значит</th></tr></thead><tbody>` +
+      typeRows.map(([verdict, entry]) => `<tr><td>${badge(entry.cls, verdict)}</td><td class="num">${entry.count}</td><td class="num">${fmtDur(entry.total)}</td>` +
+        `<td class="num">${fmtDur(entry.max)}</td><td class="num">${esc(entry.last.slice(5, 16))}</td><td class="muted">${verdictText(verdict)}</td></tr>`).join('') + '</tbody>'
+    : '<tbody><tr><td class="muted">Сбоев не было</td></tr></tbody>';
+
+  // ---------- доступность участков ----------
+  const cats = Object.keys(data.catNames || {});
+  const pctCell = (value) => {
+    if (value === '' || value == null) return '<td class="num muted">-</td>';
+    const pct = num(value);
+    const cls = pct >= 99.95 ? 'OK' : pct >= 99 ? 'LOSS' : pct >= 95 ? 'SOFT' : 'HARD';
+    return `<td class="num"><span class="pct">${pct >= 99.95 ? '' : dot(cls)}${fmtPct(pct)}</span></td>`;
+  };
+  document.getElementById('cats').innerHTML =
+    `<thead><tr><th>День</th><th class="num">Мониторинг</th><th class="num">Доступность</th>${cats.map((cat) => `<th class="num" title="${esc(data.catNames[cat])}">${esc(cat)}</th>`).join('')}</tr></thead><tbody>` +
+    daily.slice().reverse().map((row) => {
+      const date = parseTs(row.Date);
+      return `<tr><td class="nowrap">${WEEKDAYS[weekdayIdx(date)]} ${ddmm(date)}</td><td class="num">${fmtDur(num(row.MonitoredMin) * 60)}</td>${pctCell(row.UptimePct)}` +
+        cats.map((cat) => pctCell(row[`${cat}_Pct`])).join('') + '</tr>';
+    }).join('') + '</tbody>';
+
+  // ---------- IPv6 ----------
+  const hasV6 = daily.some((row) => row.V6_OK !== '' && row.V6_OK != null && (num(row.V6_OK) + num(row.V6_NO_ADDR) + num(row.V6_DOWN) + num(row.V6_PARTIAL)) > 0);
+  if (!hasV6) {
+    document.getElementById('ipv6-card').hidden = true;
+  } else {
+    const help = data.ipv6Help || {};
+    document.getElementById('ipv6-legend').innerHTML =
+      [['OK6', 'var(--ok)', 'OK'], ['NA6', 'var(--neutral)', 'NO_ADDR'], ['DOWN6', 'var(--soft)', 'DOWN'], ['PART6', 'var(--loss)', 'PARTIAL']]
+        .map(([, color, key]) => `<span ${tipAttr(esc(help[key] || ''))}><span class="dot" style="background:${color}"></span>${key}: ${esc((help[key] || '').split(':')[0])}</span>`).join('');
+    barChart(document.getElementById('ipv6-chart'), dayList,
+      (day) => {
+        const row = dailyByDate[dayKey(day)];
+        return row ? [['OK6', num(row.V6_OK)], ['NA6', num(row.V6_NO_ADDR)], ['DOWN6', num(row.V6_DOWN)], ['PART6', num(row.V6_PARTIAL)]] : [];
+      },
+      100, '%',
+      (day) => {
+        const row = dailyByDate[dayKey(day)];
+        if (!row || row.V6_OK === '') return `<b>${ddmm(day)}</b><br>нет данных по IPv6`;
+        return `<b>${WEEKDAYS[weekdayIdx(day)]} ${ddmm(day)}</b><br>OK: ${fmtPct(num(row.V6_OK))}<br>NO_ADDR (адреса нет): ${fmtPct(num(row.V6_NO_ADDR))}` +
+          `<br>DOWN (адрес есть, не работает): ${fmtPct(num(row.V6_DOWN))}${num(row.V6_PARTIAL) ? `<br>PARTIAL: ${fmtPct(num(row.V6_PARTIAL))}` : ''}`;
+      });
+  }
+
+  // ---------- инциденты ----------
+  const filterState = { classes: new Set(['HARD', 'SOFT', 'LOSS']), day: '', text: '' };
+  const filtersEl = document.getElementById('inc-filters');
+  function renderFilters() {
+    filtersEl.innerHTML = ['HARD', 'SOFT', 'LOSS'].map((cls) =>
+      `<button type="button" class="chip" data-cls="${cls}" aria-pressed="${filterState.classes.has(cls)}">${dot(cls)}${esc(CLASS_LABEL[cls])}</button>`).join('') +
+      (filterState.day ? `<button type="button" class="chip" data-clear-day aria-pressed="true">день ${esc(ddmm(parseTs(filterState.day)))} &times;</button>` : '') +
+      `<input type="search" id="inc-search" placeholder="Поиск: вердикт, адрес, код ошибки" value="${esc(filterState.text)}">`;
+    document.getElementById('inc-search').addEventListener('input', (evt) => { filterState.text = evt.target.value; renderIncidents(); });
+  }
+  filtersEl.addEventListener('click', (evt) => {
+    const chip = evt.target.closest('button');
+    if (!chip) return;
+    if (chip.hasAttribute('data-clear-day')) filterState.day = '';
+    else if (chip.dataset.cls) {
+      const cls = chip.dataset.cls;
+      if (filterState.classes.has(cls)) filterState.classes.delete(cls); else filterState.classes.add(cls);
+    }
+    renderFilters();
+    renderIncidents();
+  });
+  const LIMIT = 300;
+  function renderIncidents() {
+    const needle = filterState.text.trim().toLowerCase();
+    const rows = incidents.filter((inc) => filterState.classes.has(inc.Class) &&
+      (!filterState.day || inc.Start.slice(0, 10) === filterState.day || inc.End.slice(0, 10) === filterState.day) &&
+      (!needle || `${inc.Verdict} ${inc.Sample}`.toLowerCase().includes(needle))).slice().reverse();
+    document.getElementById('incidents').innerHTML = rows.length
+      ? `<thead><tr><th>Начало</th><th>Конец</th><th class="num">Длительность</th><th>Вердикт</th><th>Пример ошибок</th></tr></thead><tbody>` +
+        rows.slice(0, LIMIT).map((inc) => `<tr><td class="nowrap">${esc(inc.Start.slice(5, 16))}</td><td class="nowrap">${esc(inc.End.slice(11, 16))}</td>` +
+          `<td class="num">${fmtDur(num(inc.DurationSec))}</td><td>${badge(inc.Class, inc.Verdict)}</td><td class="sample mono">${esc(inc.Sample)}</td></tr>`).join('') + '</tbody>'
+      : '<tbody><tr><td class="muted">Нет инцидентов под выбранные фильтры</td></tr></tbody>';
+    document.getElementById('inc-count').textContent = rows.length > LIMIT
+      ? `Показаны последние ${LIMIT} из ${rows.length}. Все инциденты - в data\\history\\incidents.csv` : `Инцидентов: ${rows.length}`;
+  }
+  timeline.addEventListener('click', (evt) => {
+    const row = evt.target.closest('.tl-row');
+    if (!row) return;
+    filterState.day = row.dataset.day;
+    renderFilters();
+    renderIncidents();
+    document.getElementById('incidents').scrollIntoView({ behavior: 'smooth', block: 'start' });
+  });
+  renderFilters();
+  renderIncidents();
+
+  // ---------- события ----------
+  const EVENT_LABEL = { START: 'старт', STOP: 'стоп', RESUME: 'выход из сна', LINK: 'линк', ROUTE_CHANGE: 'смена маршрута', PUBLIC_IP: 'внешний IP', WAIT: 'ожидание сети', PAUSE: 'пауза', CONTINUE: 'возобновлён', ERROR: 'ошибка скрипта' };
+  document.getElementById('events').innerHTML = events.length
+    ? `<thead><tr><th>Время</th><th>Событие</th><th>Подробности</th></tr></thead><tbody>` +
+      events.slice().reverse().slice(0, 200).map((evt) => `<tr><td class="nowrap">${esc(evt.Time.slice(5))}</td><td class="nowrap">${esc(EVENT_LABEL[evt.Type] || evt.Type)}</td>` +
+        `<td class="sample mono">${esc(evt.Text)}</td></tr>`).join('') + '</tbody>'
+    : '<tbody><tr><td class="muted">Событий за период нет (events.log хранится столько же, сколько сырые данные)</td></tr></tbody>';
+
+  // ---------- справочник ----------
+  document.getElementById('help').innerHTML = Object.entries(data.verdictHelp || {})
+    .map(([key, text]) => `<dt>${esc(key)}</dt><dd>${esc(text)}</dd>`).join('');
+})();
+</script>
+</body>
+</html>

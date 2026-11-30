@@ -12,11 +12,13 @@
     pwsh -File netmon.ps1 -Mode Monitor [-DurationMin 60]
     pwsh -File netmon.ps1 -Mode Report -Hours 24 [-Out report.txt]
     pwsh -File netmon.ps1 -Mode Diff
-    pwsh -File netmon.ps1 -Mode AutostartOn        # запускать мониторинг при входе в Windows (AutostartOff - выключить)
+    pwsh -File netmon.ps1 -Mode Html -Days 30      # HTML-отчёт: лента времени, графики, когда чаще ломается
+    pwsh -File netmon.ps1 -Mode Tray               # мониторинг в трее, без окна
+    pwsh -File netmon.ps1 -Mode AutostartOn        # запускать мониторинг в трее при входе в Windows (AutostartOff - выключить)
 #>
 [CmdletBinding()]
 param(
-    [ValidateSet('Menu', 'Check', 'Monitor', 'Snapshot', 'Report', 'Diff', 'AutostartOn', 'AutostartOff', 'Cleanup')]
+    [ValidateSet('Menu', 'Check', 'Monitor', 'Tray', 'Snapshot', 'Report', 'Html', 'Diff', 'AutostartOn', 'AutostartOff', 'Cleanup')]
     [string]$Mode = 'Menu',
     [string]$OutDir = (Join-Path $PSScriptRoot 'data'),
     [ValidateRange(5, 3600)]
@@ -26,6 +28,9 @@ param(
     [int]$Hours = 0,                  # для Report: за сколько последних часов (0 = 7 дней или -Since)
     [datetime]$Since = (Get-Date).AddDays(-7),
     [string]$Out = '',                # для Report: сохранить отчёт в файл
+    [ValidateRange(1, 3650)]
+    [int]$Days = 30,                  # для Html: за сколько последних дней
+    [switch]$Tray,                    # для Monitor: работать в трее со скрытым окном (так запускает -Mode Tray и автозапуск)
     [int]$RetentionDays = -1,         # хранить данные N дней; -1 = из $Cfg, 0 = не чистить
     [switch]$Deep,
     [switch]$NoNotify,                # не показывать уведомления Windows при сбоях
@@ -153,6 +158,10 @@ New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
 $EventsFile = Join-Path $OutDir 'events.log'
 $TracesDir = Join-Path $OutDir 'traces'
 $ReportsDir = Join-Path $OutDir 'reports'
+$HistoryDir = Join-Path $OutDir 'history'          # сводки по дням/часам и инциденты: не чистятся, хранятся бессрочно
+$ReportTemplate = Join-Path $PSScriptRoot 'report_template.html'
+$TrayStopRequested = $false       # "Выход" в меню трея
+$TrayPaused = $false              # "Приостановить мониторинг" в меню трея
 
 # HTTP-проверки ходят только по IPv4. IPv6 у многих провайдеров/роутеров работает урывками: адрес есть, а трафик
 # не идёт. .NET в таком случае сначала ждёт IPv6 и ловит таймаут на сайтах с IPv6 (ya.ru, google, cloudflare),
@@ -497,18 +506,82 @@ function Get-AutostartState {
     return Test-Path $StartupLink
 }
 
-function Enable-Autostart {
+function Get-TrayLaunch {
+    # Мониторинг в трее запускается в классической консоли conhost.exe: в Windows 11 обычный запуск открывает
+    # Windows Terminal, окно которого скрипт спрятать не может. Окно conhost скрипт прячет сам (Hide-ConsoleWindow)
     $pwshPath = (Get-Command pwsh -ErrorAction Stop).Source
+    return [pscustomobject]@{
+        Exe  = Join-Path $env:SystemRoot 'System32\conhost.exe'
+        Args = '"{0}" -NoProfile -ExecutionPolicy Bypass -File "{1}" -Mode Monitor -Tray -NoPause -OutDir "{2}"' -f $pwshPath, $ScriptPath, $OutDir
+    }
+}
+
+function Start-TrayMonitor {
+    $probe = Enter-MonitorLock
+    if (-not $probe) {
+        Write-Host "Мониторинг для $OutDir уже запущен (в трее или в окне). Второй экземпляр не стартует." -ForegroundColor Yellow
+        return
+    }
+    $probe.ReleaseMutex()
+    $probe.Dispose()
+    $launch = Get-TrayLaunch
+    Start-Process -FilePath $launch.Exe -ArgumentList $launch.Args -WindowStyle Hidden -WorkingDirectory (Split-Path $ScriptPath)
+    Write-Host 'Мониторинг запущен в трее (значок netmon возле часов, может быть спрятан под стрелкой ^).' -ForegroundColor Green
+    Write-Host 'Правая кнопка по значку - меню: отчёты, папка с данными, окно с логом, остановка. Левая - показать/скрыть окно.'
+}
+
+function Get-AutostartArgs {
+    # Ярлык запускает pwsh скрыто с -Mode Tray, а скрипт уже сам поднимает скрытую консоль conhost (Start-TrayMonitor).
+    # Ярлык прямо на conhost.exe не годится: защита Windows считает такие .lnk подозрительными и сохраняет их пустыми.
+    # -OutDir только если папка данных не стандартная: чем короче аргументы ярлыка, тем меньше вопросов у антивируса
+    $defaultOut = Join-Path (Split-Path $ScriptPath) 'data'
+    $outArg = if ([IO.Path]::GetFullPath($OutDir).TrimEnd('\') -ieq [IO.Path]::GetFullPath($defaultOut).TrimEnd('\')) { '' } else { ' -OutDir "{0}"' -f $OutDir }
+    return '-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "{0}" -Mode Tray{1}' -f $ScriptPath, $outArg
+}
+
+function Set-AutostartLink([string]$Target, [string]$Arguments, [string]$WorkDir, [int]$Style, [string]$Description) {
+    # true, если ярлык сохранился и читается обратно таким, каким его записали
     $shell = New-Object -ComObject WScript.Shell
     $link = $shell.CreateShortcut($StartupLink)
-    $link.TargetPath = $pwshPath
-    $link.Arguments = '-NoProfile -ExecutionPolicy Bypass -File "{0}" -Mode Monitor -OutDir "{1}"' -f $ScriptPath, $OutDir
-    $link.WorkingDirectory = Split-Path $ScriptPath
-    $link.WindowStyle = 7      # окно свёрнуто
-    $link.Description = 'netmon: мониторинг сети, Steam и Cloudflare'
+    $link.TargetPath = $Target
+    $link.Arguments = $Arguments
+    $link.WorkingDirectory = $WorkDir
+    $link.WindowStyle = $Style
+    $link.Description = $Description
     $link.Save()
+    $check = $shell.CreateShortcut($StartupLink)
+    return $check.TargetPath -ieq $Target -and $check.Arguments -eq $Arguments
+}
+
+function Enable-Autostart([switch]$Quiet) {
+    $pwshPath = (Get-Command pwsh -ErrorAction Stop).Source
+    $saved = Set-AutostartLink $pwshPath (Get-AutostartArgs) (Split-Path $ScriptPath) 7 'netmon: мониторинг сети, Steam и Cloudflare (в трее)'
+    if (-not $saved) { throw "Ярлык автозапуска не сохранился как нужно ($StartupLink): похоже, его блокирует антивирус" }
+    if ($Quiet) { return }
     Write-Host "Автозапуск включён: $StartupLink" -ForegroundColor Green
-    Write-Host 'При входе в Windows мониторинг стартует в свёрнутом окне. Остановить: развернуть окно и нажать Q.'
+    Write-Host 'При входе в Windows мониторинг стартует в трее, без окна. Управление - правой кнопкой по значку netmon.'
+}
+
+function Update-AutostartLink {
+    # Ярлык автозапуска прошлых версий запускал мониторинг в свёрнутом окне. Переводим его на трей сами,
+    # чтобы не нужно было выключать и включать автозапуск. Только ярлык этой же папки данных.
+    # Если новый ярлык не сохранился, возвращаем старый: рабочий автозапуск в окне лучше сломанного
+    if (-not (Test-Path $StartupLink)) { return }
+    try {
+        $link = (New-Object -ComObject WScript.Shell).CreateShortcut($StartupLink)
+        $oldArgs = "$($link.Arguments)"
+        if ($oldArgs -match '-Mode Tray\b' -or $oldArgs.IndexOf($OutDir, [StringComparison]::OrdinalIgnoreCase) -lt 0) { return }
+        $old = @{ Target = $link.TargetPath; Args = $oldArgs; WorkDir = $link.WorkingDirectory; Style = $link.WindowStyle; Description = $link.Description }
+        try {
+            Enable-Autostart -Quiet
+            Write-NetEvent 'AUTOSTART ярлык автозапуска переведён на запуск в трее (со следующего входа в Windows)' 'DarkCyan'
+        } catch {
+            $null = Set-AutostartLink $old.Target $old.Args $old.WorkDir $old.Style $old.Description
+            Write-NetEvent "AUTOSTART не удалось перевести ярлык на трей, оставлен прежний: $($_.Exception.Message)" 'Yellow'
+        }
+    } catch {
+        Write-Host "Не удалось обновить ярлык автозапуска: $($_.Exception.Message)" -ForegroundColor DarkGray
+    }
 }
 
 function Disable-Autostart {
@@ -517,9 +590,14 @@ function Disable-Autostart {
 }
 
 function Wait-OrQuit([int]$Ms, [bool]$CanReadKeys) {
-    # true = пользователь нажал Q / Esc / Ctrl+C
+    # true = пользователь нажал Q / Esc / Ctrl+C или "Выход" в меню трея.
+    # Пауза / возобновление из трея прерывают ожидание (false), чтобы цикл сразу отреагировал
     $sw = [Diagnostics.Stopwatch]::StartNew()
+    $pausedAtStart = $script:TrayPaused
     do {
+        Invoke-TrayCommands
+        if ($script:TrayStopRequested) { return $true }
+        if ($script:TrayPaused -ne $pausedAtStart) { return $false }
         if ($CanReadKeys) {
             while ([Console]::KeyAvailable) {
                 $key = [Console]::ReadKey($true)
@@ -528,7 +606,7 @@ function Wait-OrQuit([int]$Ms, [bool]$CanReadKeys) {
             }
         }
         if ($sw.ElapsedMilliseconds -ge $Ms) { break }
-        Start-Sleep -Milliseconds 200
+        Start-Sleep -Milliseconds 100
     } while ($true)
     return $false
 }
@@ -605,6 +683,339 @@ public static class NetmonSession {
     } catch {
         return $false
     }
+}
+
+# ----------------------------------------------------------------------------------------------------------------
+# Трей
+# ----------------------------------------------------------------------------------------------------------------
+$StatusColors = [ordered]@{ OK = '#0aac23'; LOSS = '#fbb315'; SOFT = '#f18a59'; HARD = '#dc3c3d'; START = '#8a8a8a' }
+
+function Initialize-WindowApi {
+    if ('NetmonWindow' -as [type]) { return }
+    Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public static class NetmonWindow {
+    [DllImport("kernel32.dll")] public static extern IntPtr GetConsoleWindow();
+    [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hwnd, int command);
+    [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hwnd);
+    [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hwnd);
+    [DllImport("user32.dll")] static extern IntPtr GetSystemMenu(IntPtr hwnd, bool revert);
+    [DllImport("user32.dll")] static extern bool DeleteMenu(IntPtr menu, uint position, uint flags);
+    // убрать крестик: закрытие окна убило бы мониторинг, а значок остался бы "призраком" в трее
+    public static void DisableClose(IntPtr hwnd) {
+        var menu = GetSystemMenu(hwnd, false);
+        if (menu != IntPtr.Zero) { DeleteMenu(menu, 0xF060, 0); }
+    }
+}
+'@
+}
+
+function Set-ConsoleVisible([bool]$Visible) {
+    Initialize-WindowApi
+    $hwnd = [NetmonWindow]::GetConsoleWindow()
+    if ($hwnd -eq [IntPtr]::Zero) { return }
+    if ($Visible) {
+        $null = [NetmonWindow]::ShowWindow($hwnd, 9)      # SW_RESTORE: показать и развернуть из свёрнутого
+        $null = [NetmonWindow]::SetForegroundWindow($hwnd)
+    } else {
+        $null = [NetmonWindow]::ShowWindow($hwnd, 0)      # SW_HIDE
+    }
+}
+
+# Значок и меню трея живут в своём потоке со своим циклом сообщений: меню открывается сразу, даже пока основной
+# поток занят проверками, трассировкой или запуском. PowerShell с этим потоком общается так:
+#   - вызывает SetStartupStep / SetStatus / ShowBalloonTip / ReportDone (они передаются в поток трея);
+#   - забирает команды пунктов меню из очереди Commands (Invoke-TrayCommands): отчёты и остановку.
+# "Папка с данными" и "окно с логом" выполняются прямо в потоке трея и доступны всегда.
+$TrayTypeSource = @'
+using System;
+using System.Collections.Concurrent;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Drawing;
+using System.Drawing.Drawing2D;
+using System.Runtime.InteropServices;
+using System.Threading;
+using System.Threading.Tasks;
+using System.Windows.Forms;
+
+public sealed class NetmonTray : IDisposable {
+    [DllImport("kernel32.dll")] static extern IntPtr GetConsoleWindow();
+    [DllImport("user32.dll")] static extern bool ShowWindow(IntPtr hwnd, int command);
+    [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr hwnd);
+    [DllImport("user32.dll")] static extern bool SetForegroundWindow(IntPtr hwnd);
+    [DllImport("user32.dll")] static extern bool DestroyIcon(IntPtr handle);
+
+    public readonly ConcurrentQueue<string> Commands = new ConcurrentQueue<string>();
+    readonly string dataDir;
+    readonly Dictionary<string, Color> colors = new Dictionary<string, Color>();
+    readonly Dictionary<string, Icon> icons = new Dictionary<string, Icon>();
+    readonly List<ToolStripMenuItem> reportItems = new List<ToolStripMenuItem>();
+    readonly ManualResetEventSlim created = new ManualResetEventSlim(false);
+    Thread thread;
+    SynchronizationContext ui;
+    NotifyIcon notify;
+    ContextMenuStrip menu;
+    ToolStripMenuItem statusItem, windowItem, pauseItem, exitItem;
+    bool started, busy, paused;
+
+    public NetmonTray(string dataDir, string[] colorPairs) {
+        this.dataDir = dataDir;
+        foreach (var pair in colorPairs) {
+            var parts = pair.Split('=');
+            colors[parts[0]] = ColorTranslator.FromHtml(parts[1]);
+        }
+    }
+
+    public void Start() {
+        thread = new Thread(Run) { IsBackground = true, Name = "netmon-tray" };
+        thread.SetApartmentState(ApartmentState.STA);
+        thread.Start();
+        created.Wait(10000);
+    }
+
+    void Run() {
+        var context = new WindowsFormsSynchronizationContext();
+        SynchronizationContext.SetSynchronizationContext(context);
+        ui = context;
+        foreach (var pair in colors) { icons[pair.Key] = MakeIcon(pair.Value); }
+
+        menu = new ContextMenuStrip();
+        statusItem = new ToolStripMenuItem("Запуск мониторинга...") { Enabled = false };
+        menu.Items.Add(statusItem);
+        menu.Items.Add(new ToolStripSeparator());
+        AddReport("Отчёт HTML за 7 дней", "html7");
+        AddReport("Отчёт HTML за 30 дней", "html30");
+        AddReport("Текстовый отчёт за 24 часа", "text24");
+        menu.Items.Add(new ToolStripMenuItem("Открыть папку с данными", null, (sender, args) => OpenFolder()));
+        windowItem = new ToolStripMenuItem("Показать окно с логом", null, (sender, args) => ToggleWindow());
+        menu.Items.Add(windowItem);
+        menu.Items.Add(new ToolStripSeparator());
+        // пауза / возобновление: до подтверждения от PowerShell (SetPaused) пункт неактивен и подписан "...ю"
+        pauseItem = new ToolStripMenuItem("Приостановить мониторинг", null, (sender, args) => {
+            pauseItem.Enabled = false;
+            pauseItem.Text = paused ? "Возобновляю..." : "Приостанавливаю...";
+            Commands.Enqueue(paused ? "resume" : "pause");
+        });
+        menu.Items.Add(pauseItem);
+        menu.Items.Add(new ToolStripSeparator());
+        exitItem = new ToolStripMenuItem("Выход", null, (sender, args) => {
+            foreach (ToolStripItem item in menu.Items) { item.Enabled = false; }
+            exitItem.Text = "Выхожу...";
+            Commands.Enqueue("exit");
+        });
+        menu.Items.Add(exitItem);
+        menu.Opening += (sender, args) => { windowItem.Text = IsConsoleVisible() ? "Скрыть окно с логом" : "Показать окно с логом"; };
+        UpdateReportItems();
+
+        notify = new NotifyIcon { Icon = icons["START"], Text = "netmon: запуск...", ContextMenuStrip = menu, Visible = true };
+        notify.MouseClick += (sender, args) => { if (args.Button == MouseButtons.Left) { ToggleWindow(); } };
+        created.Set();
+        Application.Run();
+
+        notify.Visible = false;
+        notify.Dispose();
+        menu.Dispose();
+        foreach (var icon in icons.Values) { icon.Dispose(); }
+    }
+
+    static Icon MakeIcon(Color color) {
+        // круглый значок нужного цвета: состояние видно в трее без наведения
+        using (var bitmap = new Bitmap(32, 32))
+        using (var gfx = Graphics.FromImage(bitmap))
+        using (var brush = new SolidBrush(color))
+        using (var pen = new Pen(Color.FromArgb(220, 255, 255, 255), 2)) {
+            gfx.SmoothingMode = SmoothingMode.AntiAlias;
+            gfx.Clear(Color.Transparent);
+            gfx.FillEllipse(brush, 3, 3, 26, 26);
+            gfx.DrawEllipse(pen, 3, 3, 26, 26);
+            var handle = bitmap.GetHicon();
+            try { using (var temp = Icon.FromHandle(handle)) { return (Icon)temp.Clone(); } }
+            finally { DestroyIcon(handle); }
+        }
+    }
+
+    void AddReport(string text, string command) {
+        var item = new ToolStripMenuItem(text) { Tag = text };
+        item.Click += (sender, args) => {
+            busy = true;
+            item.Text = text + " - готовлю, откроется сам...";
+            UpdateReportItems();
+            Commands.Enqueue(command);
+        };
+        reportItems.Add(item);
+        menu.Items.Add(item);
+    }
+
+    void UpdateReportItems() {
+        foreach (var item in reportItems) {
+            item.Enabled = started && !busy;
+            if (!busy) { item.Text = (string)item.Tag + (started ? "" : " (после запуска)"); }
+        }
+    }
+
+    void OpenFolder() {
+        try { Process.Start(new ProcessStartInfo("explorer.exe", "\"" + dataDir + "\"") { UseShellExecute = true }); } catch { }
+    }
+
+    static bool IsConsoleVisible() {
+        var hwnd = GetConsoleWindow();
+        return hwnd != IntPtr.Zero && IsWindowVisible(hwnd);
+    }
+
+    static void ToggleWindow() {
+        var hwnd = GetConsoleWindow();
+        if (hwnd == IntPtr.Zero) { return; }
+        if (IsConsoleVisible()) { ShowWindow(hwnd, 0); }
+        else { ShowWindow(hwnd, 9); SetForegroundWindow(hwnd); }
+    }
+
+    static string Clip(string text, int max) { return text.Length > max ? text.Substring(0, max) : text; }
+
+    void Post(Action action) {
+        var context = ui;
+        if (context == null) { return; }
+        context.Post(state => { try { action(); } catch { } }, null);
+    }
+
+    // ---- вызовы из PowerShell (любой поток) ----
+    public void SetStartupStep(string text) {
+        Post(() => {
+            statusItem.Text = "Запуск: " + text;
+            notify.Text = Clip("netmon: запуск - " + text, 63);
+        });
+    }
+
+    public void SetStatus(string statusClass, string tooltip, string text) {
+        Post(() => {
+            Icon icon;
+            if (icons.TryGetValue(statusClass, out icon)) { notify.Icon = icon; }
+            notify.Text = Clip(tooltip, 63);
+            statusItem.Text = text;
+            if (!started) { started = true; UpdateReportItems(); }
+        });
+    }
+
+    // PowerShell подтверждает паузу / возобновление: меняем пункт, значок (серый) и строку состояния
+    public void SetPaused(bool isPaused, string text) {
+        Post(() => {
+            paused = isPaused;
+            pauseItem.Text = isPaused ? "Возобновить мониторинг" : "Приостановить мониторинг";
+            pauseItem.Enabled = true;
+            statusItem.Text = text;
+            Icon icon;
+            if (icons.TryGetValue("START", out icon)) { notify.Icon = icon; }
+            notify.Text = Clip(isPaused ? "netmon: пауза, мониторинг не идёт" : "netmon: возобновлено, жду проверки", 63);
+        });
+    }
+
+    public void ReportDone() {
+        Post(() => { busy = false; UpdateReportItems(); });
+    }
+
+    public void ShowBalloonTip(int timeout, string title, string text, ToolTipIcon kind) {
+        Post(() => notify.ShowBalloonTip(timeout, title, text, kind));
+    }
+
+    // Visible = false + true: Windows убирает уведомления значка из Центра уведомлений (см. Clear-Notifications)
+    public bool Visible { set { Post(() => notify.Visible = value); } }
+
+    // для тестов: за сколько мс поток трея отвечает, пока основной поток чем-то занят
+    public Task<long> MeasureLatencyAsync(int delayMs) {
+        return Task.Run(async () => {
+            await Task.Delay(delayMs);
+            var watch = Stopwatch.StartNew();
+            var done = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            ui.Post(state => done.SetResult(true), null);
+            await done.Task;
+            return watch.ElapsedMilliseconds;
+        });
+    }
+
+    public void Dispose() {
+        Post(() => Application.ExitThread());
+        if (thread != null) { thread.Join(5000); }
+    }
+}
+'@
+
+function Initialize-TrayType {
+    if ('NetmonTray' -as [type]) { return }
+    Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+    $refs = @(
+        [System.Windows.Forms.Form].Assembly.Location
+        [System.Drawing.Bitmap].Assembly.Location
+        [System.Drawing.Color].Assembly.Location
+        [System.ComponentModel.Component].Assembly.Location
+        [System.ComponentModel.CancelEventHandler].Assembly.Location
+        [System.ComponentModel.CancelEventArgs].Assembly.Location
+        'System.Collections.Concurrent', 'System.Threading', 'System.Threading.Thread', 'System.Diagnostics.Process',
+        'System.ComponentModel.Primitives', 'System.Drawing.Primitives', 'System.Runtime.InteropServices', 'System.Collections'
+    )
+    # WinForms в .NET разнесён по нескольким сборкам (Primitives, Private.Windows.Core и т.д.), состав меняется
+    # от версии к версии: берём все сборки WinForms/Drawing из папки рантайма, где лежит System.Windows.Forms
+    $desktopDir = Split-Path ([System.Windows.Forms.Form].Assembly.Location)
+    $refs += @(Get-ChildItem $desktopDir -Filter '*.dll' | Where-Object Name -Match '^System\.(Windows\.Forms|Drawing|Private\.Windows)' |
+            ForEach-Object FullName)
+    $refs = @($refs | Select-Object -Unique)
+    Add-Type -TypeDefinition $TrayTypeSource -ReferencedAssemblies $refs
+}
+
+function New-TrayIcon {
+    Initialize-TrayType
+    $pairs = [string[]]@($StatusColors.Keys | ForEach-Object { '{0}={1}' -f $_, $StatusColors[$_] })
+    $trayUi = [NetmonTray]::new($OutDir, $pairs)
+    $trayUi.Start()
+    return $trayUi
+}
+
+function Set-TrayStartup([string]$Text) {
+    # шаг запуска в меню трея: видно, чем занят мониторинг, пока отчёты ещё недоступны
+    if ($script:TrayUi) { $script:TrayUi.SetStartupStep($Text) }
+}
+
+function Invoke-TrayReport([scriptblock]$Action) {
+    # пункт меню "отчёт": ошибку показываем уведомлением, а не роняем мониторинг
+    try {
+        $null = & $Action
+    } catch {
+        Write-Host "Ошибка пункта меню: $($_.Exception.Message)" -ForegroundColor Red
+        $script:TrayUi.ShowBalloonTip(10000, 'netmon: ошибка', $_.Exception.Message, [System.Windows.Forms.ToolTipIcon]::Error)
+    } finally {
+        $script:TrayUi.ReportDone()
+    }
+}
+
+function Invoke-TrayCommands {
+    # команды из меню трея (очередь заполняет поток трея). Вызывается в паузах между циклами
+    $trayUi = $script:TrayUi
+    if (-not $trayUi) { return }
+    $command = $null
+    while ($trayUi.Commands.TryDequeue([ref]$command)) {
+        switch ($command) {
+            'exit' { $script:TrayStopRequested = $true }
+            'pause' { $script:TrayPaused = $true }
+            'resume' { $script:TrayPaused = $false }
+            'html7' { Invoke-TrayReport { Save-HtmlReport 7 -Open } }
+            'html30' { Invoke-TrayReport { Save-HtmlReport 30 -Open } }
+            'text24' { Invoke-TrayReport { Invoke-Item (Save-Report (Get-Date).AddHours(-24)) } }
+        }
+    }
+}
+
+function Update-TrayStatus($TrayUi, $Row) {
+    if (-not $TrayUi) { return }
+    $ipv6State = Get-Ipv6State $Row
+    $ipv6Text = if ($ipv6State) { ", IPv6: $ipv6State" } else { '' }
+    $TrayUi.SetStatus((Get-VerdictClass $Row.Verdict), ('netmon: {0} ({1})' -f $Row.Verdict, $Row.Time.Substring(11, 5)),
+        ('Сейчас: {0}, проверено в {1}{2}' -f $Row.Verdict, $Row.Time.Substring(11), $ipv6Text))
+}
+
+function Remove-TrayIcon($TrayUi) {
+    if (-not $TrayUi) { return }
+    $TrayUi.Dispose()
+    $script:TrayUi = $null
 }
 
 # ----------------------------------------------------------------------------------------------------------------
@@ -1090,6 +1501,25 @@ function Update-Notification($Ctx, $Row, [bool]$Quiet = $false) {
     }
 }
 
+function Suspend-Monitoring($Ctx, $TrayUi) {
+    # пауза из меню трея. Незакрытый сбой "до паузы" молча сбрасываем: что было после, монитор не видел
+    $since = Get-Date -Format 'HH:mm'
+    Write-NetEvent 'PAUSE мониторинг приостановлен из меню трея' 'Yellow'
+    Write-Host "Мониторинг на паузе с $since. Возобновить - через меню значка в трее" -ForegroundColor Yellow
+    Clear-Notifications $Ctx.Notifier
+    $Ctx.BadStreak = 0
+    $Ctx.BadSince = ''
+    $Ctx.NotifiedVerdict = ''
+    $Ctx.PrevUnexplained = @()
+    if ($TrayUi) { $TrayUi.SetPaused($true, "Пауза с $since - мониторинг не идёт") }
+}
+
+function Resume-Monitoring($Ctx, $TrayUi) {
+    Write-NetEvent 'CONTINUE мониторинг возобновлён из меню трея' 'Cyan'
+    Write-Host 'Мониторинг возобновлён' -ForegroundColor Cyan
+    if ($TrayUi) { $TrayUi.SetPaused($false, 'Возобновлено, первая проверка...') }
+}
+
 function Reset-AfterResume($Ctx, [double]$GapSec) {
     # ПК спал / был в гибернации: сбой "до сна" и сбой "после" - разные события, длительность через сон бессмысленна.
     # Состояние уведомлений сбрасываем молча, старые уведомления убираем, первые циклы после сна не уведомляем
@@ -1234,18 +1664,36 @@ function Invoke-QuickCheck([int]$Cycles = 3) {
 function Start-Monitor([int]$Minutes = 0) {
     $lock = Enter-MonitorLock
     if (-not $lock) {
-        Write-Host "Мониторинг для $OutDir уже запущен в другом окне (автозапуск?). Второй экземпляр не стартует." -ForegroundColor Yellow
-        Write-Host 'Посмотреть, что он насобирал: пункт 6 (отчёт).'
+        Write-Host "Мониторинг для $OutDir уже запущен (в трее, автозапуском или в другом окне). Второй экземпляр не стартует." -ForegroundColor Yellow
+        Write-Host 'Посмотреть, что он насобирал: пункт 8 (отчёт за N часов) или 12 (HTML-отчёт).'
         return
     }
     $startTime = Get-Date
     $canReadKeys = -not [Console]::IsInputRedirected
     $snapshot = $null
     $ctx = $null
+    $trayUi = $null
+    $notifyOn = -not $NoNotify -and $Cfg.Notify
     try {
+        if ($Tray) {
+            Initialize-WindowApi
+            $hwnd = [NetmonWindow]::GetConsoleWindow()
+            if ($hwnd -ne [IntPtr]::Zero) { [NetmonWindow]::DisableClose($hwnd) }
+            Set-ConsoleVisible $false
+            # значок появляется первым делом: меню доступно сразу, пока идёт запуск
+            $script:TrayUi = $trayUi = New-TrayIcon
+        }
+        # "Остановить" из меню трея во время запуска: проверяем между шагами, а не ждём первого цикла
+        $stopAsked = { Invoke-TrayCommands; $script:TrayStopRequested }
+        Update-AutostartLink
+        Set-TrayStartup 'сводки по дням...'
+        # сводки по дням (data\history) дописываются до чистки старых cycles_*.csv
+        Update-History
         Invoke-Cleanup $Retention
+        if (& $stopAsked) { return }
         # при автозапуске сеть может ещё не подняться: ждём маршрут по умолчанию
         if (-not (Get-ActiveRoute)) {
+            Set-TrayStartup 'жду подключения к сети...'
             Write-Host 'Нет сети (маршрута по умолчанию), жду подключения... (Q - выход)' -ForegroundColor Yellow
             Write-NetEvent 'WAIT нет маршрута по умолчанию при старте' 'Yellow'
             while (-not (Get-ActiveRoute)) {
@@ -1254,32 +1702,59 @@ function Start-Monitor([int]$Minutes = 0) {
             Start-Sleep -Seconds 5
         }
         # снапшот дописывается в фоне, мониторинг стартует сразу
+        Set-TrayStartup 'снапшот сети и список серверов Steam...'
         $snapshot = Start-Snapshot
+        if (& $stopAsked) { return }
         $route = Get-ActiveRoute
-        $summary = [pscustomobject]@{ IspHop = Resolve-IspHop $route.Gateway; SteamCm = $snapshot.SteamCm; PublicIp = Get-PublicIp }
+        Set-TrayStartup 'ищу первый узел провайдера (tracert)...'
+        $ispHop = Resolve-IspHop $route.Gateway
+        if (& $stopAsked) { return }
+        Set-TrayStartup 'внешний IP, роутер, провайдер...'
+        $summary = [pscustomobject]@{ IspHop = $ispHop; SteamCm = $snapshot.SteamCm; PublicIp = Get-PublicIp }
         $snapshot.PublicIp = $summary.PublicIp
         $ctx = Initialize-Context $summary
-        $ctx.Notifier = New-Notifier
+        # в трее уведомления показывает сам значок трея, второй значок не нужен
+        $ctx.Notifier = if (-not $Tray) { New-Notifier } elseif ($notifyOn) { $trayUi } else { $null }
+        if (& $stopAsked) { return }
+        Set-TrayStartup 'прогревочный цикл проверок...'
         Write-Host 'Прогревочный цикл (не пишется в лог: первый запуск HttpClient/TLS даёт ложные таймауты)...'
         $null = Invoke-Cycle $ctx
+        Set-TrayStartup 'первый цикл проверок...'
         $ctx.PrevUnexplained = @()
         $limitText = if ($Minutes) { "$Minutes мин" } else { 'до остановки' }
         Write-Host "Мониторинг каждые $IntervalSec с ($limitText), Cloudflare 256 КБ - раз в $CfBigStep цикл(ов). Данные: $OutDir" -ForegroundColor Cyan
-        Write-Host 'Остановить: Q, Esc или Ctrl+C - в конце будет итоговый отчёт' -ForegroundColor Cyan
+        if ($Tray) { Write-Host 'Режим трея: окно можно скрыть/показать левой кнопкой по значку, остановить - через меню значка' -ForegroundColor Cyan }
+        else { Write-Host 'Остановить: Q, Esc или Ctrl+C - в конце будет итоговый отчёт' -ForegroundColor Cyan }
 
         $sessionRows = [System.Collections.Generic.List[object]]::new()
         $monitorStart = Get-Date
         $dailyDay = (Get-Date).Date
         $lastCycleAt = $null
         $resumeGapSec = [Math]::Max(60, $IntervalSec * 4)
+        $pausedNow = $false
         if ($canReadKeys) { [Console]::TreatControlCAsInput = $true }
         while ($true) {
+            # пауза из меню трея: проверок нет (и трафика тоже), значок и меню работают, отчёты строятся
+            if ($script:TrayPaused) {
+                if (-not $pausedNow) {
+                    Suspend-Monitoring $ctx $trayUi
+                    $pausedNow = $true
+                }
+                if (Wait-OrQuit 1000 $canReadKeys) { break }
+                continue
+            }
+            if ($pausedNow) {
+                Resume-Monitoring $ctx $trayUi
+                $pausedNow = $false
+                $lastCycleAt = $null      # пауза - не сон: RESUME и сброс по разрыву не нужны
+            }
             $loopSw = [Diagnostics.Stopwatch]::StartNew()
             # циклы идут каждые $IntervalSec; большой разрыв = ПК спал (во сне скрипт не выполняется)
             if ($lastCycleAt -and ($gapSec = ((Get-Date) - $lastCycleAt).TotalSeconds) -gt $resumeGapSec) { Reset-AfterResume $ctx $gapSec }
             $lastCycleAt = Get-Date
             if ((Get-Date).Date -ne $dailyDay) {
-                # раз в сутки: чистка и свежий список CM (Steam перераспределяет нагрузку)
+                # раз в сутки: сводка за вчера, чистка и свежий список CM (Steam перераспределяет нагрузку)
+                Update-History
                 Invoke-Cleanup $Retention
                 $freshCm = @(Get-SteamCmEndpoints)
                 if (($freshCm -join ',') -ne ($ctx.SteamCm -join ',')) {
@@ -1298,6 +1773,7 @@ function Start-Monitor([int]$Minutes = 0) {
             Write-CycleLine $result.Row
             $quiet = $ctx.Notifier -and ($ctx.Cycle -le $ctx.QuietUntil -or (Test-SessionLocked))
             Update-State $ctx $result $quiet
+            Update-TrayStatus $trayUi $result.Row
             if ($snapshot -and (Complete-Snapshot $snapshot)) {
                 Write-NetEvent "SNAPSHOT готов: $($snapshot.Dir)" 'DarkGray'
                 $snapshot = $null
@@ -1308,11 +1784,13 @@ function Start-Monitor([int]$Minutes = 0) {
     } finally {
         if ($canReadKeys) { [Console]::TreatControlCAsInput = $false }
         if ($snapshot) { Stop-Snapshot $snapshot }
-        if ($ctx -and $ctx.Notifier) { $ctx.Notifier.Visible = $false; $ctx.Notifier.Dispose() }
+        if ($ctx -and $ctx.Notifier -and -not $Tray) { $ctx.Notifier.Visible = $false; $ctx.Notifier.Dispose() }
+        Remove-TrayIcon $trayUi
         if ($ctx) { Write-NetEvent 'STOP' 'Cyan' }
         $lock.ReleaseMutex()
         $lock.Dispose()
     }
+    if ($Tray) { return }      # окно скрыто, итоговый отчёт некому показывать
     Show-Report $startTime -Brief
     Show-Status $sessionRows 'Итог за сеанс мониторинга'
 }
@@ -1370,12 +1848,20 @@ function Show-Ipv6Report($Rows) {
     }
 }
 
+function Read-CycleRows([datetime]$From, [string[]]$Paths = @()) {
+    # строки cycles_*.csv с $From, по времени, с полем Ts и вердиктом без IPV6 (данные старых версий)
+    if (-not $Paths.Count) { $Paths = @(Get-ChildItem $OutDir -Filter 'cycles_*.csv' -File | Sort-Object Name | ForEach-Object FullName) }
+    $rows = @($Paths | ForEach-Object { Import-Csv $_ } | ForEach-Object {
+            $_ | Add-Member -NotePropertyName Ts -NotePropertyValue ([datetime]::ParseExact($_.Time, 'yyyy-MM-dd HH:mm:ss', $null)) -Force
+            $_.Verdict = ConvertTo-MainVerdict $_.Verdict
+            $_
+        } | Where-Object { $_.Ts -ge $From } | Sort-Object Ts)
+    return , $rows
+}
+
 function Show-Report([datetime]$From, [switch]$Brief) {
-    $rows = @(Get-ChildItem $OutDir -Filter 'cycles_*.csv' | Sort-Object Name | ForEach-Object { Import-Csv $_.FullName } |
-        ForEach-Object { $_ | Add-Member -NotePropertyName Ts -NotePropertyValue ([datetime]::ParseExact($_.Time, 'yyyy-MM-dd HH:mm:ss', $null)) -PassThru } |
-        Where-Object { $_.Ts -ge $From } | Sort-Object Ts)
+    $rows = Read-CycleRows $From
     if (-not $rows.Count) { Write-Host "Нет данных мониторинга с $From в $OutDir"; return }
-    foreach ($row in $rows) { $row.Verdict = ConvertTo-MainVerdict $row.Verdict }
 
     $incidents = Get-Incidents $rows ([Math]::Max(60, $IntervalSec * 4))
     $stats = @{}
@@ -1404,7 +1890,7 @@ function Show-Report([datetime]$From, [switch]$Brief) {
     if (Test-Path $EventsFile) {
         Get-Content $EventsFile | Where-Object {
             $_ -match '^(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)' -and [datetime]::ParseExact($Matches[1], 'yyyy-MM-dd HH:mm:ss', $null) -ge $From -and
-            $_ -match '^\S+ \S+ (LINK|ROUTE_CHANGE|ROUTE|PUBLIC_IP|START|CHECK|STOP|WAIT|PROBE|RESUME)\b'
+            $_ -match '^\S+ \S+ (LINK|ROUTE_CHANGE|ROUTE|PUBLIC_IP|START|CHECK|STOP|WAIT|PROBE|RESUME|PAUSE|CONTINUE|ERROR)\b'
         } | ForEach-Object { "  $_" } | Write-Host
     }
 
@@ -1438,41 +1924,308 @@ function Save-Report([datetime]$From, [string]$Path = '') {
     $body = if ($marks.Count -ge 3 -and $marks[2] - $marks[1] -gt 1) { $lines[($marks[1] + 1)..($marks[2] - 1)] } else { $lines }
     Set-Content -Path $Path -Value $body -Encoding utf8BOM
     Write-Host "`nОтчёт сохранён: $Path" -ForegroundColor Green
+    return $Path
+}
+
+# ----------------------------------------------------------------------------------------------------------------
+# История (data\history) и HTML-отчёт
+# ----------------------------------------------------------------------------------------------------------------
+# Сырые cycles_*.csv хранятся RetentionDays, а сводки в history\ - бессрочно (единицы КБ в день):
+#   daily.csv     - строка на день: время мониторинга, доступность, минуты сбоев, доступность каждого участка, IPv6
+#   hourly.csv    - строка на час: сколько минут мониторинг работал и сколько из них были сбои ("когда чаще ломается")
+#   incidents.csv - строка на сбой: начало, конец, длительность, вердикт, пример ошибок
+#   spans.csv     - когда мониторинг работал (для ленты времени: всё остальное - "нет данных")
+$HistoryCats = @('GW', 'ISP', 'DNS', 'RU_PING', 'RU_HTTP', 'INTL_PING', 'INTL_HTTP', 'CF_HTTP', 'CF_BIG', 'STEAM_HTTP', 'STEAM_CM')
+$ReportEventTypes = 'LINK|ROUTE_CHANGE|PUBLIC_IP|START|STOP|WAIT|RESUME|PAUSE|CONTINUE|ERROR'
+
+function Get-VerdictClass([string]$Verdict) {
+    # OK / LOSS (потери, шум) / SOFT (Cloudflare, Steam) / HARD (сеть, роутер, провайдер, DNS, зарубеж) / NO_DATA
+    if ($Verdict -in 'OK', 'NO_DATA', 'START') { return $Verdict }
+    $flags = @($Verdict -split '\+')
+    if ($flags[0] -in $HardVerdicts) { return 'HARD' }
+    if (@($flags | Where-Object { $_ -ne 'LOSS' }).Count) { return 'SOFT' }
+    return 'LOSS'
+}
+
+function Format-Num([double]$Value) {
+    # числа в history\*.csv - с точкой, независимо от языка Windows
+    return [Math]::Round($Value, 1).ToString([cultureinfo]::InvariantCulture)
+}
+
+function Add-RowWeights($Rows, [int]$GapSec) {
+    # Sec: сколько секунд "покрывает" цикл - до следующего цикла, а перед дырой в данных - один интервал
+    for ($idx = 0; $idx -lt $Rows.Count; $idx++) {
+        $weight = $IntervalSec
+        if ($idx + 1 -lt $Rows.Count) {
+            $delta = ($Rows[$idx + 1].Ts - $Rows[$idx].Ts).TotalSeconds
+            if ($delta -ge 0 -and $delta -le $GapSec) { $weight = $delta }
+        }
+        $Rows[$idx] | Add-Member -NotePropertyName Sec -NotePropertyValue $weight -Force
+    }
+}
+
+function Get-DayStats($Rows, [int]$GapSec) {
+    # Сводка одного дня по строкам cycles (с Ts и Sec): строка daily, строки hourly, инциденты, периоды работы монитора
+    $date = $Rows[0].Ts.ToString('yyyy-MM-dd')
+    $total = @{ OK = 0.0; LOSS = 0.0; SOFT = 0.0; HARD = 0.0 }
+    $hours = @{}
+    $catOk = @{}
+    $catAll = @{}
+    $ipv6Count = [ordered]@{ OK = 0; NO_ADDR = 0; DOWN = 0; PARTIAL = 0 }
+    foreach ($row in $Rows) {
+        $cls = Get-VerdictClass $row.Verdict
+        if (-not $total.ContainsKey($cls)) { continue }
+        $total[$cls] += $row.Sec
+        $hour = $row.Ts.Hour
+        if (-not $hours.ContainsKey($hour)) { $hours[$hour] = @{ OK = 0.0; LOSS = 0.0; SOFT = 0.0; HARD = 0.0 } }
+        $hours[$hour][$cls] += $row.Sec
+        foreach ($cat in $HistoryCats) {
+            if ("$($row.$cat)" -match '^(\d+)/(\d+)') { $catOk[$cat] += [int]$Matches[1]; $catAll[$cat] += [int]$Matches[2] }
+        }
+        if ($state = Get-Ipv6State $row) { $ipv6Count[$state]++ }
+    }
+
+    $rawIncidents = Get-Incidents $Rows $GapSec
+    $incidents = @(foreach ($inc in $rawIncidents) {
+            $cls = Get-VerdictClass $inc.Verdict
+            if ($cls -eq 'NO_DATA' -or ($cls -eq 'LOSS' -and $inc.Cycles -lt $Cfg.ReportMinLoss)) { continue }
+            # сбой из одного цикла перед дырой в данных: длительность - хотя бы один интервал
+            $end = if ($inc.End -gt $inc.Start) { $inc.End } else { $inc.Start.AddSeconds($IntervalSec) }
+            [pscustomobject][ordered]@{
+                Start       = $inc.Start.ToString('yyyy-MM-dd HH:mm:ss')
+                End         = $end.ToString('yyyy-MM-dd HH:mm:ss')
+                DurationSec = [int]($end - $inc.Start).TotalSeconds
+                Verdict     = $inc.Verdict
+                Class       = $cls
+                Cycles      = $inc.Cycles
+                Sample      = $inc.Sample
+            }
+        })
+
+    $spans = [System.Collections.Generic.List[object]]::new()
+    $spanStart = $Rows[0].Ts
+    for ($idx = 1; $idx -le $Rows.Count; $idx++) {
+        $prev = $Rows[$idx - 1]
+        if ($idx -eq $Rows.Count -or ($Rows[$idx].Ts - $prev.Ts).TotalSeconds -gt $GapSec) {
+            $spans.Add([pscustomobject][ordered]@{
+                    Start = $spanStart.ToString('yyyy-MM-dd HH:mm:ss')
+                    End   = $prev.Ts.AddSeconds($prev.Sec).ToString('yyyy-MM-dd HH:mm:ss')
+                })
+            if ($idx -lt $Rows.Count) { $spanStart = $Rows[$idx].Ts }
+        }
+    }
+
+    $monitored = $total.OK + $total.LOSS + $total.SOFT + $total.HARD
+    $problems = @($incidents | Where-Object Class -In 'HARD', 'SOFT')
+    $top = $problems | Group-Object Verdict | Sort-Object { ($_.Group | Measure-Object DurationSec -Sum).Sum } -Descending | Select-Object -First 1
+    $longest = if ($problems.Count) { ($problems | Measure-Object DurationSec -Maximum).Maximum } else { 0 }
+    $ipv6Total = $ipv6Count.OK + $ipv6Count.NO_ADDR + $ipv6Count.DOWN + $ipv6Count.PARTIAL
+    $daily = [ordered]@{
+        Date         = $date
+        MonitoredMin = Format-Num ($monitored / 60)
+        UptimePct    = Format-Num (100 * ($total.OK + $total.LOSS) / [Math]::Max(1, $monitored))
+        HardMin      = Format-Num ($total.HARD / 60)
+        SoftMin      = Format-Num ($total.SOFT / 60)
+        LossMin      = Format-Num ($total.LOSS / 60)
+        Incidents    = $problems.Count
+        LongestMin   = Format-Num ($longest / 60)
+        TopProblem   = $(if ($top) { $top.Name } else { '' })
+    }
+    foreach ($cat in $HistoryCats) {
+        $daily["${cat}_Pct"] = if ($catAll[$cat]) { Format-Num (100 * $catOk[$cat] / $catAll[$cat]) } else { '' }
+    }
+    foreach ($state in $ipv6Count.Keys) {
+        $daily["V6_$state"] = if ($ipv6Total) { Format-Num (100 * $ipv6Count[$state] / $ipv6Total) } else { '' }
+    }
+
+    $weekday = (([int]$Rows[0].Ts.DayOfWeek + 6) % 7) + 1      # 1 = понедельник ... 7 = воскресенье
+    $hourly = @(foreach ($hour in $hours.Keys | Sort-Object) {
+            $bucket = $hours[$hour]
+            [pscustomobject][ordered]@{
+                Date         = $date
+                Hour         = $hour
+                Weekday      = $weekday
+                MonitoredMin = Format-Num (($bucket.OK + $bucket.LOSS + $bucket.SOFT + $bucket.HARD) / 60)
+                HardMin      = Format-Num ($bucket.HARD / 60)
+                SoftMin      = Format-Num ($bucket.SOFT / 60)
+                LossMin      = Format-Num ($bucket.LOSS / 60)
+            }
+        })
+    return [pscustomobject]@{ Daily = [pscustomobject]$daily; Hourly = $hourly; Incidents = $incidents; Spans = $spans.ToArray() }
+}
+
+function Save-HistoryRows([string]$Name, $Rows) {
+    $items = @($Rows)
+    if (-not $items.Count) { return }
+    $items | Export-Csv -Path (Join-Path $HistoryDir $Name) -Append -NoTypeInformation -Encoding utf8
+}
+
+function Update-History {
+    # Дописывает в history\ сводки за завершённые дни, которых там ещё нет (сегодняшний день считается на лету в отчёте)
+    $dailyFile = Join-Path $HistoryDir 'daily.csv'
+    $done = if (Test-Path $dailyFile) { @(Import-Csv $dailyFile | ForEach-Object Date) } else { @() }
+    $today = (Get-Date).ToString('yyyy-MM-dd')
+    $byDate = @{}
+    foreach ($file in Get-ChildItem $OutDir -Filter 'cycles_*.csv' -File) {
+        if ($file.Name -notmatch '^cycles_(\d{4})(\d\d)(\d\d)') { continue }
+        $iso = '{0}-{1}-{2}' -f $Matches[1], $Matches[2], $Matches[3]
+        if ($iso -ge $today -or $iso -in $done) { continue }
+        if (-not $byDate.ContainsKey($iso)) { $byDate[$iso] = [System.Collections.Generic.List[string]]::new() }
+        $byDate[$iso].Add($file.FullName)
+    }
+    if (-not $byDate.Count) { return }
+    New-Item -ItemType Directory -Force -Path $HistoryDir | Out-Null
+    $gapSec = [Math]::Max(60, $IntervalSec * 4)
+    foreach ($iso in $byDate.Keys | Sort-Object) {
+        $rows = Read-CycleRows ([datetime]::MinValue) $byDate[$iso].ToArray()
+        if (-not $rows.Count) { continue }
+        Add-RowWeights $rows $gapSec
+        $stats = Get-DayStats $rows $gapSec
+        Save-HistoryRows 'hourly.csv' $stats.Hourly
+        Save-HistoryRows 'incidents.csv' $stats.Incidents
+        Save-HistoryRows 'spans.csv' $stats.Spans
+        Save-HistoryRows 'daily.csv' @($stats.Daily)      # последним: день считается сохранённым, только когда всё записано
+    }
+    Write-NetEvent ('HISTORY сводки за {0} дн. сохранены в {1}' -f $byDate.Count, $HistoryDir) 'DarkGray'
+}
+
+function Import-HistoryRows([string]$Name, [string]$KeyField, [string]$FromKey, [string[]]$UniqueBy) {
+    # строки history\$Name с даты $FromKey; дубли (два экземпляра дописали один день) отбрасываются
+    $path = Join-Path $HistoryDir $Name
+    if (-not (Test-Path $path)) { return , @() }
+    $rows = @(Import-Csv $path | Where-Object { $_.$KeyField.Substring(0, 10) -ge $FromKey } |
+            Group-Object $UniqueBy | ForEach-Object { $_.Group[0] })
+    return , $rows
+}
+
+function Get-History([datetime]$From) {
+    # история за период: сохранённые дни + сегодняшний день, посчитанный на лету
+    $fromKey = $From.ToString('yyyy-MM-dd')
+    $daily = [System.Collections.Generic.List[object]](Import-HistoryRows 'daily.csv' 'Date' $fromKey @('Date'))
+    $hourly = [System.Collections.Generic.List[object]](Import-HistoryRows 'hourly.csv' 'Date' $fromKey @('Date', 'Hour'))
+    $incidents = [System.Collections.Generic.List[object]](Import-HistoryRows 'incidents.csv' 'Start' $fromKey @('Start', 'Verdict'))
+    $spans = [System.Collections.Generic.List[object]](Import-HistoryRows 'spans.csv' 'Start' $fromKey @('Start'))
+
+    $todayFiles = @(Get-ChildItem $OutDir -Filter ('cycles_{0:yyyyMMdd}*.csv' -f (Get-Date)) -File | ForEach-Object FullName)
+    $todayKey = (Get-Date).ToString('yyyy-MM-dd')
+    if ($todayFiles.Count -and $todayKey -notin $daily.Date) {
+        $rows = Read-CycleRows (Get-Date).Date $todayFiles
+        if ($rows.Count) {
+            $gapSec = [Math]::Max(60, $IntervalSec * 4)
+            Add-RowWeights $rows $gapSec
+            $stats = Get-DayStats $rows $gapSec
+            $daily.Add($stats.Daily)
+            foreach ($item in $stats.Hourly) { $hourly.Add($item) }
+            foreach ($item in $stats.Incidents) { $incidents.Add($item) }
+            foreach ($item in $stats.Spans) { $spans.Add($item) }
+        }
+    }
+    return [pscustomobject]@{
+        Daily     = @($daily | Sort-Object Date)
+        Hourly    = @($hourly)
+        Incidents = @($incidents | Sort-Object Start)
+        Spans     = @($spans | Sort-Object Start)
+    }
+}
+
+function Get-ReportEvents([datetime]$From) {
+    # события events.log для HTML-отчёта (старт/стоп, сон, линк, маршрут, внешний IP)
+    if (-not (Test-Path $EventsFile)) { return , @() }
+    $fromKey = $From.ToString('yyyy-MM-dd HH:mm:ss')
+    $events = @(Get-Content $EventsFile | ForEach-Object {
+            if ($_ -match "^(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d) ($ReportEventTypes)\b ?(.*)$" -and $Matches[1] -ge $fromKey) {
+                [pscustomobject]@{ Time = $Matches[1]; Type = $Matches[2]; Text = $Matches[3] }
+            }
+        })
+    return , $events
+}
+
+function Get-LatestRow {
+    # последний записанный цикл (для "сейчас" в HTML-отчёте)
+    $file = Get-ChildItem $OutDir -Filter 'cycles_*.csv' -File | Sort-Object LastWriteTime | Select-Object -Last 1
+    if (-not $file) { return $null }
+    $row = Import-Csv $file.FullName | Select-Object -Last 1
+    if (-not $row) { return $null }
+    $verdict = ConvertTo-MainVerdict $row.Verdict
+    return [pscustomobject]@{ Time = $row.Time; Verdict = $verdict; Class = Get-VerdictClass $verdict; Fails = $row.Fails; Ipv6 = Get-Ipv6State $row }
+}
+
+function Save-HtmlReport([int]$Period = 30, [switch]$Open) {
+    # HTML-отчёт одним файлом (без интернета): лента времени, сбои по дням, когда чаще ломается, IPv6, инциденты
+    if (-not (Test-Path $ReportTemplate)) { throw "Нет шаблона отчёта: $ReportTemplate (должен лежать рядом с netmon.ps1)" }
+    Update-History
+    $from = (Get-Date).Date.AddDays(1 - $Period)
+    $history = Get-History $from
+    if (-not $history.Daily.Count) { Write-Host "Нет данных мониторинга за последние $Period дн. в $OutDir" -ForegroundColor Yellow; return $null }
+
+    $catNames = [ordered]@{}
+    foreach ($cat in $HistoryCats) { $catNames[$cat] = $CatNames[$cat] }
+    $data = [ordered]@{
+        generated   = '{0:yyyy-MM-dd HH:mm:ss}' -f (Get-Date)
+        from        = $from.ToString('yyyy-MM-dd')
+        to          = (Get-Date).ToString('yyyy-MM-dd')
+        period      = $Period
+        interval    = $IntervalSec
+        verdictHelp = $VerdictHelp
+        ipv6Help    = $Ipv6Help
+        catNames    = $catNames
+        current     = Get-LatestRow
+        daily       = @($history.Daily)
+        hourly      = @($history.Hourly)
+        incidents   = @($history.Incidents)
+        spans       = @($history.Spans)
+        events      = @(Get-ReportEvents $from)
+    }
+    $json = (ConvertTo-Json -InputObject $data -Depth 6 -Compress).Replace('</', '<\/')
+    $html = (Get-Content $ReportTemplate -Raw -Encoding utf8).Replace('__NETMON_DATA__', $json)
+    New-Item -ItemType Directory -Force -Path $ReportsDir | Out-Null
+    $path = Join-Path $ReportsDir ('report_{0:yyyyMMdd_HHmmss}.html' -f (Get-Date))
+    Set-Content -Path $path -Value $html -Encoding utf8
+    Write-Host "HTML-отчёт за $Period дн.: $path" -ForegroundColor Green
+    if ($Open) { Invoke-Item $path }
+    return $path
 }
 
 # ----------------------------------------------------------------------------------------------------------------
 # Menu
 # ----------------------------------------------------------------------------------------------------------------
 function Show-Menu {
+    Update-AutostartLink
     while ($true) {
         Write-Host ''
         Write-Host '================ netmon: диагностика сети / Steam / РКН ================' -ForegroundColor Cyan
+        # главное - наверху (проверка, автозапуск, трей), остальное - под чертой
         Write-Host '  1  Быстрая проверка (~1 мин): что работает, что нет'
-        Write-Host '  2  Снапшот сети: сохранить маршруты и конфиг (~1.5 мин)'
-        Write-Host '  3  Снапшот + pathping: потери на каждом хопе (~5-7 мин)'
-        Write-Host '  4  Мониторинг до остановки (Q / Esc / Ctrl+C), в конце отчёт'
-        Write-Host '  5  Мониторинг на N минут, в конце отчёт'
-        Write-Host '  6  Отчёт за последние N часов (+ сохраняется в data\reports)'
-        Write-Host '  7  Сравнить маршруты двух последних снапшотов'
-        Write-Host '  8  Открыть папку с данными'
         $autostartText = if (Get-AutostartState) { 'ВКЛЮЧЁН - выбрать, чтобы выключить' } else { 'выключен - выбрать, чтобы включить' }
-        Write-Host "  9  Автозапуск мониторинга при входе в Windows (сейчас: $autostartText)"
+        Write-Host "  2  Автозапуск мониторинга в трее при входе в Windows (сейчас: $autostartText)"
+        Write-Host '  3  Запустить мониторинг в трее (без окна, управление - правой кнопкой по значку)'
+        Write-Host '  ______________________________ дополнительно ______________________________' -ForegroundColor DarkGray
+        Write-Host '  4  Снапшот сети: сохранить маршруты и конфиг (~1.5 мин)'
+        Write-Host '  5  Снапшот + pathping: потери на каждом хопе (~5-7 мин)'
+        Write-Host '  6  Мониторинг в этом окне до остановки (Q / Esc / Ctrl+C), в конце отчёт'
+        Write-Host '  7  Мониторинг в этом окне на N минут, в конце отчёт'
+        Write-Host '  8  Отчёт за последние N часов (+ сохраняется в data\reports)'
+        Write-Host '  9  Сравнить маршруты двух последних снапшотов'
+        Write-Host '  10 Открыть папку с данными'
         $retentionText = if ($Retention -gt 0) { "старше $Retention дн." } else { 'отключена' }
-        Write-Host "  10 Очистить старые данные ($retentionText; при мониторинге - автоматически раз в сутки)"
+        Write-Host "  11 Очистить старые данные ($retentionText; при мониторинге - автоматически раз в сутки)"
+        Write-Host '  12 HTML-отчёт за N дней: лента времени, графики, когда чаще ломается (откроется в браузере)'
         Write-Host '  0  Выход'
         $choice = (Read-Host 'Выберите пункт').Trim()
         try {
             switch ($choice) {
                 '1' { Invoke-QuickCheck 3 }
-                '2' { $null = Save-Snapshot }
-                '3' { $null = Save-Snapshot -WithPathping }
-                '4' { Start-Monitor 0 }
-                '5' { Start-Monitor (Read-Number 'Сколько минут мониторить' 30) }
-                '6' { Save-Report (Get-Date).AddHours(-(Read-Number 'За сколько последних часов' 24)) }
-                '7' { Compare-Snapshots }
-                '8' { Invoke-Item $OutDir }
-                '9' { if (Get-AutostartState) { Disable-Autostart } else { Enable-Autostart } }
-                '10' { Invoke-Cleanup $Retention -Loud }
+                '2' { if (Get-AutostartState) { Disable-Autostart } else { Enable-Autostart } }
+                '3' { Start-TrayMonitor }
+                '4' { $null = Save-Snapshot }
+                '5' { $null = Save-Snapshot -WithPathping }
+                '6' { Start-Monitor 0 }
+                '7' { Start-Monitor (Read-Number 'Сколько минут мониторить' 30) }
+                '8' { $null = Save-Report (Get-Date).AddHours(-(Read-Number 'За сколько последних часов' 24)) }
+                '9' { Compare-Snapshots }
+                '10' { Invoke-Item $OutDir }
+                '11' { Invoke-Cleanup $Retention -Loud }
+                '12' { $null = Save-HtmlReport (Read-Number 'За сколько последних дней' 30) -Open }
                 '0' { return }
                 default { Write-Host 'Нет такого пункта' -ForegroundColor Yellow; continue }
             }
@@ -1496,9 +2249,11 @@ try {
         'Diff' { Compare-Snapshots }
         'Report' {
             $from = if ($Hours -gt 0) { (Get-Date).AddHours(-$Hours) } else { $Since }
-            if ($Out) { Save-Report $from $Out } else { Show-Report $from }
+            if ($Out) { $null = Save-Report $from $Out } else { Show-Report $from }
         }
+        'Html' { $null = Save-HtmlReport $Days -Open }
         'Monitor' { Start-Monitor $DurationMin }
+        'Tray' { Start-TrayMonitor }
         'AutostartOn' { Enable-Autostart }
         'AutostartOff' { Disable-Autostart }
         'Cleanup' { Invoke-Cleanup $Retention -Loud }
@@ -1507,9 +2262,12 @@ try {
     $failed = $true
     Write-Host "Ошибка: $($_.Exception.Message)" -ForegroundColor Red
     Write-Host $_.ScriptStackTrace -ForegroundColor DarkGray
+    # в трее окно скрыто: без записи в журнал причина падения потерялась бы
+    if ($Tray -or $Mode -eq 'Tray') { try { Write-NetEvent "ERROR $($_.Exception.Message) | $($_.ScriptStackTrace -replace '\s+', ' ')" 'Red' } catch { } }
 } finally {
     # окно, открытое только под этот скрипт, иначе закроется сразу и результат не будет виден
-    $needPause = ($Mode -ne 'Menu' -or $failed) -and -not $NoPause -and -not [Console]::IsInputRedirected
+    # -Mode Tray запускается из автозапуска со скрытым окном: ждать Enter там некому
+    $needPause = ($Mode -ne 'Menu' -or $failed) -and $Mode -ne 'Tray' -and -not $NoPause -and -not [Console]::IsInputRedirected
     if ($needPause -and (Test-OwnConsole)) { $null = Read-Host "`nEnter - закрыть окно" }
 }
 if ($failed) { exit 1 }
