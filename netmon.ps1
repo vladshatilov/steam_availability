@@ -13,12 +13,13 @@
     pwsh -File netmon.ps1 -Mode Report -Hours 24 [-Out report.txt]
     pwsh -File netmon.ps1 -Mode Diff
     pwsh -File netmon.ps1 -Mode Html -Days 30      # HTML-отчёт: лента времени, графики, когда чаще ломается
+    pwsh -File netmon.ps1 -Mode HtmlDay [-Date 2026-12-01]   # подробный HTML-отчёт за день (по умолчанию сегодня)
     pwsh -File netmon.ps1 -Mode Tray               # мониторинг в трее, без окна
     pwsh -File netmon.ps1 -Mode AutostartOn        # запускать мониторинг в трее при входе в Windows (AutostartOff - выключить)
 #>
 [CmdletBinding()]
 param(
-    [ValidateSet('Menu', 'Check', 'Monitor', 'Tray', 'Snapshot', 'Report', 'Html', 'Diff', 'AutostartOn', 'AutostartOff', 'Cleanup')]
+    [ValidateSet('Menu', 'Check', 'Monitor', 'Tray', 'Snapshot', 'Report', 'Html', 'HtmlDay', 'Diff', 'AutostartOn', 'AutostartOff', 'Cleanup')]
     [string]$Mode = 'Menu',
     [string]$OutDir = (Join-Path $PSScriptRoot 'data'),
     [ValidateRange(5, 3600)]
@@ -30,6 +31,7 @@ param(
     [string]$Out = '',                # для Report: сохранить отчёт в файл
     [ValidateRange(1, 3650)]
     [int]$Days = 30,                  # для Html: за сколько последних дней
+    [datetime]$Date = (Get-Date).Date,  # для HtmlDay: за какой день подробный отчёт (пока есть сырые cycles_*.csv)
     [switch]$Tray,                    # для Monitor: работать в трее со скрытым окном (так запускает -Mode Tray и автозапуск)
     [int]$RetentionDays = -1,         # хранить данные N дней; -1 = из $Cfg, 0 = не чистить
     [switch]$Deep,
@@ -62,6 +64,42 @@ $Cfg = @{
     # Steam иногда отдаёт CM в Далласе/Гонконге; клиент из РФ к ним не ходит. Берём только эти дата-центры (префикс поля dc)
     SteamCmDcs      = @('sto', 'fra', 'ams', 'waw', 'hel', 'vie', 'lhr', 'par', 'mad')
     SteamCmFallback = @('cmp1-fra1.steamserver.net:27018', 'cmp1-fra2.steamserver.net:27020', 'cmp2-sto1.steamserver.net:27022')
+    # Дополнительные сервисы, как IPv6: проверяются каждый цикл, но в вердикт, LOSS, значок трея и уведомления
+    # не входят - их сбой не считается проблемой сети. Включить / выключить - Enabled. Http - адреса, которые
+    # должны ответить (любым HTTP-кодом), Tcp - хост:порт, к которым должно открыться TCP-соединение.
+    # Ключ - имя колонки в CSV: только латиница A-Z, цифры и _. Свой сервис добавляется так же
+    SideServices    = [ordered]@{
+        APPLE_MUSIC = @{
+            Name = 'Apple Music'; Enabled = $true
+            Http = @(
+                'https://music.apple.com/',               # веб-плеер и страницы
+                'https://amp-api.music.apple.com/',       # API каталога и медиатеки (им пользуется приложение)
+                'https://play.itunes.apple.com/',         # выдача прав на воспроизведение
+                'https://aod-ssl.itunes.apple.com/'       # CDN, с которого идёт сам звук
+            )
+        }
+        YOUTUBE     = @{
+            Name = 'YouTube'; Enabled = $false
+            Http = @(
+                'https://www.youtube.com/generate_204',   # сайт и приложение
+                'https://i.ytimg.com/generate_204',       # превью и картинки
+                'https://redirector.googlevideo.com/report_mapping'   # CDN видео
+            )
+        }
+        DISCORD     = @{
+            Name = 'Discord'; Enabled = $false
+            Http = @(
+                'https://discord.com/api/v9/gateway',     # API
+                'https://gateway.discord.gg/',            # сервер чата и голосовых (websocket)
+                'https://cdn.discordapp.com/'             # картинки и файлы
+            )
+        }
+        TELEGRAM    = @{
+            Name = 'Telegram'; Enabled = $false
+            Http = @('https://web.telegram.org/', 'https://api.telegram.org/')
+            Tcp  = @('149.154.167.51:443', '149.154.175.53:443')   # серверы приложения (DC2, DC1)
+        }
+    }
     IspHop          = ''        # IP первого хопа провайдера; пусто = определить автоматически через tracert
     PublicIpEvery   = 20        # проверять внешний IP каждые N циклов (и после восстановления от серьёзного сбоя)
     TraceCooldownS  = 300       # не чаще одного tracert на цель за N секунд
@@ -115,12 +153,51 @@ $CatNames = [ordered]@{
     IPV6       = 'IPv6 (доп., на вердикт не влияет)'
 }
 
+# Дополнительные сервисы ($Cfg.SideServices): имена всех (в данных прошлых дней могут быть и выключенные сейчас)
+# и список включённых - их проверяет мониторинг и пишет колонками в CSV
+$ServiceNames = [ordered]@{}
+$EnabledServices = @()
+foreach ($key in $Cfg.SideServices.Keys) {
+    $svc = $Cfg.SideServices[$key]
+    if ($key -cnotmatch '^[A-Z][A-Z0-9_]*$' -or $key -in $CatNames.Keys) {
+        Write-Host "SideServices: ключ '$key' пропущен - нужны латиница A-Z, цифры и _, и не имя основной проверки" -ForegroundColor Yellow
+        continue
+    }
+    $ServiceNames[$key] = if ($svc.Name) { "$($svc.Name)" } else { $key }
+    $CatNames[$key] = '{0} (доп., на вердикт не влияет)' -f $ServiceNames[$key]
+    if ($svc.Enabled -and @(@($svc.Http) + @($svc.Tcp) | Where-Object { $_ }).Count) { $EnabledServices += $key }
+}
+
+# Дополнительные проверки: в вердикт и LOSS не входят, уведомлений не вызывают, в отчётах - отдельные разделы
+$SideCats = @('IPV6') + @($ServiceNames.Keys)
+# все колонки категорий в cycles_*.csv, в порядке колонок
+$RowCats = @('GW', 'ISP', 'DNS', 'RU_PING', 'INTL_PING', 'RU_HTTP', 'INTL_HTTP', 'CF_HTTP', 'CF_BIG', 'STEAM_HTTP', 'STEAM_CM', 'IPV6') + $EnabledServices
+
 # IPv6 - дополнительная проверка: в вердикт не входит, уведомлений не вызывает, в отчёте отдельный раздел
 $Ipv6Help = [ordered]@{
     'OK'      = 'IPv6 работает'
     'NO_ADDR' = 'нет глобального IPv6-адреса: Windows всё отправляет по IPv4, на работу не влияет'
     'DOWN'    = 'IPv6-адрес есть, но IPv6 не работает: программы без быстрого отката на IPv4 могут подвисать на сайтах с IPv6 (ya.ru, google, youtube, cloudflare). Браузеры и Steam почти не страдают'
     'PARTIAL' = 'часть IPv6-проверок не прошла'
+}
+
+# Пояснения к состояниям доп. сервисов; для сервисов без своих текстов - общие (Get-ServiceHelp)
+$ServiceHelpText = @{
+    APPLE_MUSIC = [ordered]@{
+        'OK'      = 'Apple Music доступен'
+        'DOWN'    = 'не отвечает ни один адрес Apple Music: музыка не играет, каталог и медиатека не грузятся'
+        'PARTIAL' = 'часть адресов Apple Music не отвечает: может не грузиться каталог или обрываться воспроизведение (что именно - по адресу в строке ошибок)'
+    }
+}
+
+function Get-ServiceHelp([string]$Key) {
+    if ($ServiceHelpText[$Key]) { return $ServiceHelpText[$Key] }
+    $name = if ($ServiceNames[$Key]) { $ServiceNames[$Key] } else { $Key }
+    return [ordered]@{
+        'OK'      = "$name доступен"
+        'DOWN'    = "не отвечает ни один адрес $name"
+        'PARTIAL' = "часть адресов $name не отвечает (какие - в строке ошибок)"
+    }
 }
 
 $HardVerdicts = @('LINK_DOWN', 'LAN_ROUTER', 'PROVIDER_EDGE', 'PROVIDER_UPSTREAM', 'PROVIDER', 'DNS', 'INTL_DOWN')
@@ -264,7 +341,17 @@ function Write-NetEvent([string]$Text, [string]$Color = 'Cyan', [string]$Time = 
     # $Time: время цикла из строки CSV, чтобы события совпадали со строками cycles_*.csv
     $stamp = if ($Time) { $Time } else { '{0:yyyy-MM-dd HH:mm:ss}' -f (Get-Date) }
     $line = '{0} {1}' -f $stamp, $Text
-    Add-Content -Path $EventsFile -Value $line -Encoding utf8
+    # файл может быть занят (антивирус, ручная очистка из меню во время мониторинга): пара попыток,
+    # а если не вышло - мониторинг не роняем, строка остаётся только на экране
+    foreach ($attempt in 1..3) {
+        try {
+            [IO.File]::AppendAllText($EventsFile, $line + [Environment]::NewLine, [Text.UTF8Encoding]::new($false))
+            break
+        } catch {
+            if ($attempt -lt 3) { Start-Sleep -Milliseconds 200 }
+            else { Write-Host "  (не удалось записать в events.log: $($_.Exception.Message))" -ForegroundColor DarkGray }
+        }
+    }
     Write-Host "  >> $line" -ForegroundColor $Color
 }
 
@@ -446,6 +533,17 @@ function Read-Number([string]$Prompt, [int]$Default) {
     return $Default
 }
 
+function Read-Day {
+    # дата для подробного отчёта: пусто = сегодня, число N = N дней назад, или ГГГГ-ММ-ДД / ДД.ММ.ГГГГ
+    $answer = (Read-Host 'За какой день: Enter - сегодня, 1 - вчера, N - N дней назад или дата ГГГГ-ММ-ДД').Trim()
+    $parsed = [datetime]::MinValue
+    $back = 0
+    if (-not $answer) { return (Get-Date).Date }
+    if ([int]::TryParse($answer, [ref]$back) -and $back -ge 0) { return (Get-Date).Date.AddDays(-$back) }
+    if ([datetime]::TryParseExact($answer, [string[]]@('yyyy-MM-dd', 'dd.MM.yyyy'), $null, 'None', [ref]$parsed)) { return $parsed.Date }
+    throw "Не понял дату: $answer"
+}
+
 function Test-OwnConsole {
     # true, если окно консоли создано именно для этого процесса (запуск через Win+R, ярлык, автозагрузку)
     # и закроется сразу после выхода. Из открытого терминала или .bat к консоли подключено >= 2 процессов.
@@ -466,7 +564,18 @@ public static class NetmonConsole {
     }
 }
 
+function Get-DataStamp($Item) {
+    # Время файла или папки данных по имени (cycles_ГГГГММДД - конец того дня, остальные - ГГГГММДД_ЧЧММСС в имени),
+    # а не по LastWriteTime: оно меняется при копировании папки или сохранении CSV из Excel
+    $stamp = [datetime]::MinValue
+    if ($Item.Name -match '^cycles_(\d{8})' -and [datetime]::TryParseExact($Matches[1], 'yyyyMMdd', $null, 'None', [ref]$stamp)) { return $stamp.AddDays(1) }
+    if ($Item.Name -match '(\d{8}_\d{6})' -and [datetime]::TryParseExact($Matches[1], 'yyyyMMdd_HHmmss', $null, 'None', [ref]$stamp)) { return $stamp }
+    return $Item.LastWriteTime
+}
+
 function Invoke-Cleanup([int]$Days, [switch]$Loud) {
+    # сначала сводки в history\ за прошедшие дни: после удаления cycles_*.csv посчитать их будет не из чего
+    Update-History
     if ($Days -le 0) { if ($Loud) { Write-Host 'Очистка отключена (RetentionDays = 0)' }; return }
     $border = (Get-Date).AddDays(-$Days)
     $removed = 0
@@ -474,13 +583,17 @@ function Invoke-Cleanup([int]$Days, [switch]$Loud) {
     foreach ($dir in $TracesDir, $ReportsDir) {
         if (Test-Path $dir) { $oldFiles += Get-ChildItem $dir -File }
     }
-    foreach ($file in $oldFiles | Where-Object LastWriteTime -LT $border) { Remove-Item $file.FullName -Force; $removed++ }
+    foreach ($file in $oldFiles | Where-Object { (Get-DataStamp $_) -lt $border }) {
+        try { Remove-Item $file.FullName -Force; $removed++ } catch { Write-Host "  не удалось удалить $($file.Name): $($_.Exception.Message)" -ForegroundColor DarkGray }
+    }
 
     $snapRoot = Join-Path $OutDir 'snapshots'
     if (Test-Path $snapRoot) {
         $oldSnaps = Get-ChildItem $snapRoot -Directory | Sort-Object Name -Descending |
-            Select-Object -Skip $Cfg.KeepSnapshots | Where-Object LastWriteTime -LT $border
-        foreach ($snap in $oldSnaps) { Remove-Item $snap.FullName -Recurse -Force; $removed++ }
+            Select-Object -Skip $Cfg.KeepSnapshots | Where-Object { (Get-DataStamp $_) -lt $border }
+        foreach ($snap in $oldSnaps) {
+            try { Remove-Item $snap.FullName -Recurse -Force; $removed++ } catch { Write-Host "  не удалось удалить $($snap.Name): $($_.Exception.Message)" -ForegroundColor DarkGray }
+        }
     }
 
     $trimmed = 0
@@ -685,6 +798,126 @@ public static class NetmonSession {
     }
 }
 
+# STOP при выключении / перезагрузке / выходе из Windows и при закрытии окна крестиком. Windows в этих случаях
+# не даёт скрипту доработать до finally: процесс убивается через несколько секунд. Поэтому строку STOP пишет сам
+# обработчик (C#), прямо в момент события, а основной поток PowerShell для этого не нужен:
+#   - WM_ENDSESSION приходит только обычным окнам (не message-only), поэтому есть своё невидимое окно в своём потоке;
+#   - закрытие консоли (CTRL_CLOSE_EVENT) ловит SetConsoleCtrlHandler.
+# STOP пишется один раз: кто первым вызвал ClaimStop (обработчик или finally в Start-Monitor), тот и пишет
+$ShutdownTypeSource = @'
+using System;
+using System.Globalization;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Threading;
+
+public static class NetmonShutdown {
+    delegate bool CtrlHandler(int ctrlType);
+    delegate IntPtr WndProc(IntPtr hwnd, uint msg, IntPtr wParam, IntPtr lParam);
+
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    struct WndClass {
+        public uint Style; public WndProc Proc; public int ClsExtra; public int WndExtra; public IntPtr Instance;
+        public IntPtr Icon; public IntPtr Cursor; public IntPtr Background; public string MenuName; public string ClassName;
+    }
+    [StructLayout(LayoutKind.Sequential)]
+    struct Msg { public IntPtr Hwnd; public uint Message; public IntPtr WParam; public IntPtr LParam; public uint Time; public int X; public int Y; }
+
+    [DllImport("kernel32.dll")] static extern bool SetConsoleCtrlHandler(CtrlHandler handler, bool add);
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] static extern IntPtr GetModuleHandleW(string name);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern ushort RegisterClassW(ref WndClass wc);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    static extern IntPtr CreateWindowExW(uint exStyle, string cls, string title, uint style, int x, int y, int width, int height,
+        IntPtr parent, IntPtr menu, IntPtr instance, IntPtr param);
+    [DllImport("user32.dll")] static extern IntPtr DefWindowProcW(IntPtr hwnd, uint msg, IntPtr wParam, IntPtr lParam);
+    [DllImport("user32.dll")] static extern int GetMessageW(out Msg msg, IntPtr hwnd, uint min, uint max);
+    [DllImport("user32.dll")] static extern bool TranslateMessage(ref Msg msg);
+    [DllImport("user32.dll")] static extern IntPtr DispatchMessageW(ref Msg msg);
+
+    const uint WM_QUERYENDSESSION = 0x11, WM_ENDSESSION = 0x16;
+    const long ENDSESSION_LOGOFF = 0x80000000L;
+
+    static string logPath;
+    static int stopped;
+    static CtrlHandler ctrlHandler;      // делегаты в полях: иначе сборщик мусора уберёт их, пока Windows их вызывает
+    static WndProc wndProc;
+    static readonly ManualResetEventSlim ready = new ManualResetEventSlim(false);
+
+    // невидимое окно, которому Windows шлёт WM_ENDSESSION (для тестов)
+    public static IntPtr Window { get; private set; }
+
+    public static void Install(string eventsFile) {
+        logPath = eventsFile;
+        if (ctrlHandler != null) { return; }
+        ctrlHandler = OnConsoleEvent;
+        SetConsoleCtrlHandler(ctrlHandler, true);
+        new Thread(Pump) { IsBackground = true, Name = "netmon-shutdown" }.Start();
+        ready.Wait(5000);
+    }
+
+    // true только у первого вызвавшего: строка STOP пишется один раз
+    public static bool ClaimStop() { return Interlocked.Exchange(ref stopped, 1) == 0; }
+
+    static bool OnConsoleEvent(int ctrlType) {
+        // 2 - закрыли окно консоли, 5 - выход из Windows, 6 - выключение (5 и 6 приходят, только если нет окон)
+        if (ctrlType == 2) { WriteStop("закрыто окно"); }
+        else if (ctrlType == 5) { WriteStop("выход из Windows"); }
+        else if (ctrlType == 6) { WriteStop("выключение или перезагрузка Windows"); }
+        return false;
+    }
+
+    static IntPtr OnMessage(IntPtr hwnd, uint msg, IntPtr wParam, IntPtr lParam) {
+        if (msg == WM_QUERYENDSESSION) { return new IntPtr(1); }      // выключению не мешаем
+        // wParam = 0: выключение отменили (другая программа не дала), STOP не пишем
+        if (msg == WM_ENDSESSION && wParam != IntPtr.Zero) {
+            WriteStop((lParam.ToInt64() & ENDSESSION_LOGOFF) != 0 ? "выход из Windows" : "выключение или перезагрузка Windows");
+            return IntPtr.Zero;
+        }
+        return DefWindowProcW(hwnd, msg, wParam, lParam);
+    }
+
+    static void Pump() {
+        try {
+            wndProc = OnMessage;
+            var wc = new WndClass { Proc = wndProc, Instance = GetModuleHandleW(null), ClassName = "netmon-shutdown-" + Environment.ProcessId };
+            if (RegisterClassW(ref wc) == 0) { return; }
+            Window = CreateWindowExW(0, wc.ClassName, "netmon", 0, 0, 0, 0, 0, IntPtr.Zero, IntPtr.Zero, wc.Instance, IntPtr.Zero);
+            if (Window == IntPtr.Zero) { return; }
+        } finally {
+            ready.Set();
+        }
+        Msg msg;
+        while (GetMessageW(out msg, IntPtr.Zero, 0, 0) > 0) { TranslateMessage(ref msg); DispatchMessageW(ref msg); }
+    }
+
+    static void WriteStop(string reason) {
+        if (logPath == null || !ClaimStop()) { return; }
+        var line = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture) + " STOP (" + reason + ")" + Environment.NewLine;
+        for (int attempt = 0; attempt < 3; attempt++) {
+            try { File.AppendAllText(logPath, line, new UTF8Encoding(false)); return; }
+            catch { Thread.Sleep(100); }
+        }
+    }
+}
+'@
+
+function Register-ShutdownStop {
+    # после START: при выключении Windows / закрытии окна в events.log всё равно появится STOP
+    try {
+        if (-not ('NetmonShutdown' -as [type])) { Add-Type -TypeDefinition $ShutdownTypeSource }
+        [NetmonShutdown]::Install($EventsFile)
+    } catch {
+        Write-Host "  STOP при выключении Windows записываться не будет: $($_.Exception.Message)" -ForegroundColor DarkGray
+    }
+}
+
+function Test-StopPending {
+    # true, если STOP ещё никто не записал (обработчик выключения / закрытия окна мог успеть первым)
+    if (-not ('NetmonShutdown' -as [type])) { return $true }
+    return [NetmonShutdown]::ClaimStop()
+}
+
 # ----------------------------------------------------------------------------------------------------------------
 # Трей
 # ----------------------------------------------------------------------------------------------------------------
@@ -785,6 +1018,7 @@ public sealed class NetmonTray : IDisposable {
         statusItem = new ToolStripMenuItem("Запуск мониторинга...") { Enabled = false };
         menu.Items.Add(statusItem);
         menu.Items.Add(new ToolStripSeparator());
+        AddReport("Подробный отчёт HTML за сегодня", "htmlday");
         AddReport("Отчёт HTML за 7 дней", "html7");
         AddReport("Отчёт HTML за 30 дней", "html30");
         AddReport("Текстовый отчёт за 24 часа", "text24");
@@ -997,6 +1231,7 @@ function Invoke-TrayCommands {
             'exit' { $script:TrayStopRequested = $true }
             'pause' { $script:TrayPaused = $true }
             'resume' { $script:TrayPaused = $false }
+            'htmlday' { Invoke-TrayReport { Save-DayHtmlReport (Get-Date).Date -Open } }
             'html7' { Invoke-TrayReport { Save-HtmlReport 7 -Open } }
             'html30' { Invoke-TrayReport { Save-HtmlReport 30 -Open } }
             'text24' { Invoke-TrayReport { Invoke-Item (Save-Report (Get-Date).AddHours(-24)) } }
@@ -1006,10 +1241,17 @@ function Invoke-TrayCommands {
 
 function Update-TrayStatus($TrayUi, $Row) {
     if (-not $TrayUi) { return }
-    $ipv6State = Get-Ipv6State $Row
-    $ipv6Text = if ($ipv6State) { ", IPv6: $ipv6State" } else { '' }
-    $TrayUi.SetStatus((Get-VerdictClass $Row.Verdict), ('netmon: {0} ({1})' -f $Row.Verdict, $Row.Time.Substring(11, 5)),
-        ('Сейчас: {0}, проверено в {1}{2}' -f $Row.Verdict, $Row.Time.Substring(11), $ipv6Text))
+    $sideText = ''
+    if ($ipv6State = Get-Ipv6State $Row) { $sideText += ", IPv6: $ipv6State" }
+    # доп. сервисы в вердикт и цвет значка не входят, но их сбой виден и в подсказке значка
+    $sideTip = ''
+    foreach ($key in $EnabledServices) {
+        if (-not ($state = Get-ServiceState $Row $key)) { continue }
+        $sideText += ", $($ServiceNames[$key]): $state"
+        if ($state -in 'DOWN', 'PARTIAL') { $sideTip += ", $($ServiceNames[$key]) $state" }
+    }
+    $TrayUi.SetStatus((Get-VerdictClass $Row.Verdict), ('netmon: {0} ({1}){2}' -f $Row.Verdict, $Row.Time.Substring(11, 5), $sideTip),
+        ('Сейчас: {0}, проверено в {1}{2}' -f $Row.Verdict, $Row.Time.Substring(11), $sideText))
 }
 
 function Remove-TrayIcon($TrayUi) {
@@ -1174,6 +1416,7 @@ function Initialize-Context($Summary, [string]$Label = 'START') {
         NotifiedVerdict = ''
         Notifier        = $null
         LastIpv6        = ''
+        SideStates      = @{}      # доп. сервисы: ключ -> @{ Last = состояние; Candidate = новое, ждёт второго цикла }
         Quiet           = $false
         QuietUntil      = 0
     }
@@ -1189,7 +1432,7 @@ function Update-Context($Ctx, $Route) {
     Write-NetEvent ("ROUTE_CHANGE '{0}' gw {1} -> '{2}' gw {3}" -f $Ctx.Alias, $Ctx.Gateway, $Route.Alias, $Route.Gateway) 'Magenta'
     $summary = [pscustomobject]@{ IspHop = Resolve-IspHop $Route.Gateway; SteamCm = $Ctx.SteamCm; PublicIp = $Ctx.PublicIp }
     $new = Initialize-Context $summary 'ROUTE'
-    foreach ($field in 'Cycle', 'LastVerdict', 'LastLink', 'LastTrace', 'TraceJobs', 'PrevUnexplained', 'BadStreak', 'BadSince', 'NotifiedVerdict', 'Notifier', 'LastIpv6', 'Quiet', 'QuietUntil') {
+    foreach ($field in 'Cycle', 'LastVerdict', 'LastLink', 'LastTrace', 'TraceJobs', 'PrevUnexplained', 'BadStreak', 'BadSince', 'NotifiedVerdict', 'Notifier', 'LastIpv6', 'SideStates', 'Quiet', 'QuietUntil') {
         $new.$field = $Ctx.$field
     }
     return $new
@@ -1323,8 +1566,8 @@ function Get-Verdict {
     elseif (& $noneOk 'STEAM_CM') { $flags.Add('STEAM_CM') }
     elseif (& $noneOk 'STEAM_HTTP') { $flags.Add('STEAM_WEB') }
 
-    # IPv6 - дополнительная проверка (см. Get-Ipv6State): ни флага, ни LOSS
-    $explained = @(@($flags | ForEach-Object { $FlagCats[$_] }) + 'IPV6')
+    # IPv6 и доп. сервисы (Apple Music и т.д.) - дополнительные проверки (см. $SideCats): ни флага, ни LOSS
+    $explained = @(@($flags | ForEach-Object { $FlagCats[$_] }) + $SideCats)
     $unexplained = @(@($Checks) | Where-Object { $_ -and -not $_.Ok -and $_.Cat -notin $explained } |
         ForEach-Object { '{0}|{1}' -f $_.Cat, $_.Target } | Select-Object -Unique)
     # одиночный сбой одной проверки (8.8.8.8 режет ICMP, api.steampowered.com иногда медлит) - не LOSS
@@ -1344,6 +1587,19 @@ function Get-Ipv6State($Row) {
     if ($Matches[1] -eq $Matches[2]) { return 'OK' }
     if ($Matches[1] -eq '0') { return 'DOWN' }
     return 'PARTIAL'
+}
+
+function Get-ServiceState($Row, [string]$Key) {
+    # Состояние доп. сервиса по строке CSV: OK / DOWN / PARTIAL, '' = не проверялся (выключен или данные старых версий)
+    if ("$($Row.$Key)" -notmatch '^(\d+)/(\d+)') { return '' }
+    if ($Matches[1] -eq $Matches[2]) { return 'OK' }
+    if ($Matches[1] -eq '0') { return 'DOWN' }
+    return 'PARTIAL'
+}
+
+function Get-CatFails([string]$Fails, [string]$Cat) {
+    # из строки ошибок цикла - только ошибки одной категории
+    return (@($Fails -split '; ' | Where-Object { $_ -like "${Cat}:*" }) -join '; ')
 }
 
 function ConvertTo-MainVerdict([string]$Verdict) {
@@ -1378,6 +1634,10 @@ function Invoke-Cycle($Ctx, $Route) {
     if ($cfBigDue) { $async.Add((Start-Check 'CF_BIG' 'big' $Cfg.CfBig)) }
     foreach ($tgt in $Cfg.SteamHttp) { $async.Add((Start-Check 'STEAM_HTTP' 'http' $tgt)) }
     foreach ($tgt in $Ctx.SteamCm) { $async.Add((Start-Check 'STEAM_CM' 'tcp' $tgt)) }
+    foreach ($key in $EnabledServices) {
+        foreach ($tgt in @($Cfg.SideServices[$key].Http) | Where-Object { $_ }) { $async.Add((Start-Check $key 'http' $tgt)) }
+        foreach ($tgt in @($Cfg.SideServices[$key].Tcp) | Where-Object { $_ }) { $async.Add((Start-Check $key 'tcp' $tgt)) }
+    }
 
     # DNS синхронный, поэтому после запуска асинхронных проверок: его таймауты не задерживают остальные
     $checks = [System.Collections.Generic.List[object]]::new()
@@ -1410,7 +1670,7 @@ function Invoke-Cycle($Ctx, $Route) {
         Iface = $(if ($Route) { $Route.Alias } else { '' })
         Link  = $link
     }
-    foreach ($cat in 'GW', 'ISP', 'DNS', 'RU_PING', 'INTL_PING', 'RU_HTTP', 'INTL_HTTP', 'CF_HTTP', 'CF_BIG', 'STEAM_HTTP', 'STEAM_CM', 'IPV6') {
+    foreach ($cat in $RowCats) {
         $row[$cat] = Format-Cat $byCat[$cat]
     }
     if (-not $Ctx.HasIpv6) { $row.IPV6 = 'noaddr' }
@@ -1419,7 +1679,27 @@ function Invoke-Cycle($Ctx, $Route) {
     return [pscustomobject]@{ Row = [pscustomobject]$row; Checks = $checks.ToArray() }
 }
 
+$PendingCycleRows = [System.Collections.Generic.List[object]]::new()
+
 function Save-CycleRow($Row) {
+    # CSV за сегодня может быть открыт в Excel: Excel запрещает запись в открытый файл. Тогда строки копятся
+    # в памяти (до суток) и дописываются, когда файл освободится, а мониторинг продолжает работать
+    $PendingCycleRows.Add($Row)
+    $wasPending = $PendingCycleRows.Count
+    try {
+        while ($PendingCycleRows.Count) {
+            Write-CycleRowFile $PendingCycleRows[0]
+            $PendingCycleRows.RemoveAt(0)
+        }
+        if ($wasPending -gt 1) { Write-NetEvent "CSV файл освободился, дописано отложенных циклов: $wasPending" 'DarkGray' }
+    } catch {
+        $count = $PendingCycleRows.Count
+        if ($count -eq 1) { Write-NetEvent "CSV не удалось записать цикл (файл открыт в Excel?), строки копятся в памяти: $($_.Exception.Message)" 'Yellow' }
+        if ($count -gt 6000) { $PendingCycleRows.RemoveAt(0) }
+    }
+}
+
+function Write-CycleRowFile($Row) {
     # файл по дате цикла (а не текущей), чтобы цикл в 23:59:59 не уехал в завтрашний файл
     $csv = Join-Path $OutDir ('cycles_{0}.csv' -f ($Row.Time.Substring(0, 10) -replace '-', ''))
     if (Test-Path $csv) {
@@ -1442,7 +1722,7 @@ function Get-TraceTargets([string]$Verdict, $Checks, $Ctx) {
             '^INTL_DOWN$' { $targets['8.8.8.8'] = $flag }
             '^(CF_|STEAM_|LOSS$)' {
                 $cats = if ($flag -eq 'LOSS') { $null } else { $FlagCats[$flag] }
-                $hosts = @($Checks | Where-Object { -not $_.Ok -and $_.Cat -notin 'DNS', 'IPV6' -and (-not $cats -or $_.Cat -in $cats) } |
+                $hosts = @($Checks | Where-Object { -not $_.Ok -and $_.Cat -notin @('DNS') + $SideCats -and (-not $cats -or $_.Cat -in $cats) } |
                     ForEach-Object { Get-CheckHost $_ } | Where-Object { $_ } | Select-Object -Unique -First $Cfg.TracesPerFlag)
                 foreach ($hostName in $hosts) { if (-not $targets.Contains($hostName)) { $targets[$hostName] = $flag } }
             }
@@ -1532,6 +1812,41 @@ function Reset-AfterResume($Ctx, [double]$GapSec) {
     $Ctx.QuietUntil = $Ctx.Cycle + $Cfg.NotifyResumeGrace
 }
 
+function Invoke-Traces($Ctx, $Targets, [string]$Time) {
+    # трассировки до целей (цель -> причина), не чаще раза в TraceCooldownS на цель
+    foreach ($tgt in $Targets.Keys) {
+        $last = $Ctx.LastTrace[$tgt]
+        if ($last -and ((Get-Date) - $last).TotalSeconds -lt $Cfg.TraceCooldownS) { continue }
+        $Ctx.LastTrace[$tgt] = Get-Date
+        $trace = Start-Trace $tgt $Targets[$tgt]
+        $Ctx.TraceJobs.Add($trace.Job)
+        Write-NetEvent "TRACE $tgt -> $($trace.File)" 'DarkCyan' $Time
+    }
+}
+
+function Update-ServiceState($Ctx, $Result, [string]$Key) {
+    # Событие <ключ сервиса> (APPLE_MUSIC и т.д.) и трассировка не ответивших адресов - когда новое состояние
+    # держится 2 цикла подряд: одиночный таймаут одного адреса - шум, как одиночный сбой в LOSS
+    $row = $Result.Row
+    if (-not ($state = Get-ServiceState $row $Key)) { return }
+    if (-not $Ctx.SideStates[$Key]) { $Ctx.SideStates[$Key] = @{ Last = ''; Candidate = '' } }
+    $side = $Ctx.SideStates[$Key]
+    if ($state -eq $side.Last) { $side.Candidate = ''; return }
+    if ($side.Last -and $state -ne $side.Candidate) { $side.Candidate = $state; return }
+    $prev = if ($side.Last) { $side.Last } else { 'START' }
+    $side.Last = $state
+    $side.Candidate = ''
+    if ($prev -eq 'START' -and $state -eq 'OK') { return }      # старт в норме - не событие
+    $fails = Get-CatFails $row.Fails $Key
+    $color = if ($state -eq 'OK') { 'DarkGreen' } else { 'Yellow' }
+    Write-NetEvent ('{0} {1} -> {2} ({3}){4}' -f $Key, $prev, $state, (Get-ServiceHelp $Key)[$state], $(if ($fails) { " | $fails" } else { '' })) $color $row.Time
+    if ($state -eq 'OK') { return }
+    $targets = [ordered]@{}
+    $Result.Checks | Where-Object { $_.Cat -eq $Key -and -not $_.Ok } | ForEach-Object { Get-CheckHost $_ } |
+        Select-Object -Unique -First $Cfg.TracesPerFlag | ForEach-Object { $targets[$_] = $Key }
+    Invoke-Traces $Ctx $targets $row.Time
+}
+
 function Update-State($Ctx, $Result, [bool]$Quiet = $false) {
     $row = $Result.Row
     if ($row.Link -ne $Ctx.LastLink) {
@@ -1550,18 +1865,11 @@ function Update-State($Ctx, $Result, [bool]$Quiet = $false) {
         $color = if ($row.Verdict -eq 'OK') { 'Green' } else { 'Red' }
         Write-NetEvent "VERDICT $($Ctx.LastVerdict) -> $($row.Verdict) | $($row.Fails)" $color $row.Time
         if ($row.Verdict -ne 'OK' -and $row.Verdict -ne 'LINK_DOWN') {
-            $targets = Get-TraceTargets $row.Verdict $Result.Checks $Ctx
-            foreach ($tgt in $targets.Keys) {
-                $last = $Ctx.LastTrace[$tgt]
-                if ($last -and ((Get-Date) - $last).TotalSeconds -lt $Cfg.TraceCooldownS) { continue }
-                $Ctx.LastTrace[$tgt] = Get-Date
-                $trace = Start-Trace $tgt $targets[$tgt]
-                $Ctx.TraceJobs.Add($trace.Job)
-                Write-NetEvent "TRACE $tgt -> $($trace.File)" 'DarkCyan' $row.Time
-            }
+            Invoke-Traces $Ctx (Get-TraceTargets $row.Verdict $Result.Checks $Ctx) $row.Time
         }
         $Ctx.LastVerdict = $row.Verdict
     }
+    foreach ($key in $EnabledServices) { Update-ServiceState $Ctx $Result $key }
     Update-Notification $Ctx $row $Quiet
     if ($recovered -or ($Ctx.Cycle % $Cfg.PublicIpEvery -eq 0)) {
         $ip = Get-PublicIp
@@ -1582,7 +1890,11 @@ function Write-CycleLine($Row) {
     $line = '{0} {1,-20} gw {2,-9} ru {3,-9} intl {4,-9} dns {5,-5} cf {6,-9} cf256k {7,-9} steam {8,-9} cm {9}' -f
         $Row.Time.Substring(11), $Row.Verdict, $Row.GW, $Row.RU_PING, $Row.INTL_PING, $Row.DNS.Split(' ')[0],
         $Row.CF_HTTP, $Row.CF_BIG, $Row.STEAM_HTTP, $Row.STEAM_CM
-    if ($Row.IPV6 -and $Row.IPV6 -ne '-') { $line += " | доп. v6 $($Row.IPV6)" }
+    # дополнительные проверки (на вердикт не влияют) - после черты
+    if ($Row.IPV6 -and $Row.IPV6 -ne '-') { $line += " | IPv6 $($Row.IPV6)" }
+    foreach ($key in $ServiceNames.Keys) {
+        if ($Row.$key -and $Row.$key -ne '-') { $line += " | $($ServiceNames[$key]) $($Row.$key)" }
+    }
     Write-Host $line -ForegroundColor $color
     if ($Row.Fails) { Write-Host "         $($Row.Fails)" -ForegroundColor DarkGray }
 }
@@ -1686,10 +1998,8 @@ function Start-Monitor([int]$Minutes = 0) {
         # "Остановить" из меню трея во время запуска: проверяем между шагами, а не ждём первого цикла
         $stopAsked = { Invoke-TrayCommands; $script:TrayStopRequested }
         Update-AutostartLink
-        Set-TrayStartup 'сводки по дням...'
-        # сводки по дням (data\history) дописываются до чистки старых cycles_*.csv
-        Update-History
-        Invoke-Cleanup $Retention
+        Set-TrayStartup 'сводки по дням и очистка старых данных...'
+        Invoke-Cleanup $Retention      # сначала дописывает сводки по дням (data\history), потом чистит
         if (& $stopAsked) { return }
         # при автозапуске сеть может ещё не подняться: ждём маршрут по умолчанию
         if (-not (Get-ActiveRoute)) {
@@ -1713,6 +2023,7 @@ function Start-Monitor([int]$Minutes = 0) {
         $summary = [pscustomobject]@{ IspHop = $ispHop; SteamCm = $snapshot.SteamCm; PublicIp = Get-PublicIp }
         $snapshot.PublicIp = $summary.PublicIp
         $ctx = Initialize-Context $summary
+        Register-ShutdownStop
         # в трее уведомления показывает сам значок трея, второй значок не нужен
         $ctx.Notifier = if (-not $Tray) { New-Notifier } elseif ($notifyOn) { $trayUi } else { $null }
         if (& $stopAsked) { return }
@@ -1754,7 +2065,6 @@ function Start-Monitor([int]$Minutes = 0) {
             $lastCycleAt = Get-Date
             if ((Get-Date).Date -ne $dailyDay) {
                 # раз в сутки: сводка за вчера, чистка и свежий список CM (Steam перераспределяет нагрузку)
-                Update-History
                 Invoke-Cleanup $Retention
                 $freshCm = @(Get-SteamCmEndpoints)
                 if (($freshCm -join ',') -ne ($ctx.SteamCm -join ',')) {
@@ -1769,7 +2079,8 @@ function Start-Monitor([int]$Minutes = 0) {
             if ($ctx.Cycle % $Cfg.ReprobeEvery -eq 0) { Update-Reachability $ctx }
             $result = Invoke-Cycle $ctx $route
             Save-CycleRow $result.Row
-            $sessionRows.Add($result.Row)
+            # итог сеанса нужен только в окне; в трее мониторинг идёт неделями - не копим строки в памяти
+            if (-not $Tray) { $sessionRows.Add($result.Row) }
             Write-CycleLine $result.Row
             $quiet = $ctx.Notifier -and ($ctx.Cycle -le $ctx.QuietUntil -or (Test-SessionLocked))
             Update-State $ctx $result $quiet
@@ -1786,7 +2097,7 @@ function Start-Monitor([int]$Minutes = 0) {
         if ($snapshot) { Stop-Snapshot $snapshot }
         if ($ctx -and $ctx.Notifier -and -not $Tray) { $ctx.Notifier.Visible = $false; $ctx.Notifier.Dispose() }
         Remove-TrayIcon $trayUi
-        if ($ctx) { Write-NetEvent 'STOP' 'Cyan' }
+        if ($ctx -and (Test-StopPending)) { Write-NetEvent 'STOP' 'Cyan' }
         $lock.ReleaseMutex()
         $lock.Dispose()
     }
@@ -1848,9 +2159,69 @@ function Show-Ipv6Report($Rows) {
     }
 }
 
+function Get-RowServices($Rows) {
+    # доп. сервисы для сводки / отчёта: включённые сейчас и те, что есть в данных (могли выключить позже)
+    $keys = [Collections.Generic.List[string]]::new()
+    foreach ($key in $ServiceNames.Keys) {
+        if ($key -in $EnabledServices) { $keys.Add($key); continue }
+        foreach ($row in $Rows) {
+            if ("$($row.$key)" -match '^\d+/\d+') { $keys.Add($key); break }
+        }
+    }
+    return , $keys.ToArray()
+}
+
+function Get-ServicePeriods($Rows, [int]$GapSec, [string]$Key) {
+    # Периоды, когда доп. сервис не работал (DOWN) или работал частично (PARTIAL от ReportMinLoss циклов подряд),
+    # в формате инцидентов history\incidents.csv с классом SIDE и вердиктом <ключ>_DOWN / <ключ>_PARTIAL
+    # (в основные сбои и доступность не входят)
+    $svcRows = @(foreach ($row in $Rows) {
+            $state = Get-ServiceState $row $Key
+            [pscustomobject]@{ Ts = $row.Ts; Verdict = $(if ($state -in 'DOWN', 'PARTIAL') { "${Key}_$state" } else { 'OK' }); Fails = Get-CatFails $row.Fails $Key }
+        })
+    $rawPeriods = Get-Incidents $svcRows $GapSec      # массив целиком (return , ...): сначала в переменную, потом перебор
+    $periods = @(foreach ($inc in $rawPeriods) {
+            if ($inc.Verdict -eq 'NO_DATA' -or ($inc.Verdict -eq "${Key}_PARTIAL" -and $inc.Cycles -lt $Cfg.ReportMinLoss)) { continue }
+            $end = if ($inc.End -gt $inc.Start) { $inc.End } else { $inc.Start.AddSeconds($IntervalSec) }
+            [pscustomobject][ordered]@{
+                Start       = $inc.Start.ToString('yyyy-MM-dd HH:mm:ss')
+                End         = $end.ToString('yyyy-MM-dd HH:mm:ss')
+                DurationSec = [int]($end - $inc.Start).TotalSeconds
+                Verdict     = $inc.Verdict
+                Class       = 'SIDE'
+                Cycles      = $inc.Cycles
+                Sample      = $inc.Sample
+            }
+        })
+    return , $periods
+}
+
+function Show-ServiceReport($Rows, [string]$Key) {
+    # Раздел отчёта про доп. сервис: на вердикт не влияет, но видно, когда он не работал и что именно не отвечало
+    $states = @($Rows | ForEach-Object { Get-ServiceState $_ $Key } | Where-Object { $_ })
+    if (-not $states.Count) { return }
+    $help = Get-ServiceHelp $Key
+    Write-Host "`n$($ServiceNames[$Key]) (дополнительно, на вердикт и уведомления не влияет):" -ForegroundColor Cyan
+    foreach ($grp in $states | Group-Object | Sort-Object Count -Descending) {
+        $color = if ($grp.Name -eq 'OK') { 'Green' } else { 'Yellow' }
+        Write-Host ('  {0,-8} {1,6:P1}  {2}' -f $grp.Name, ($grp.Count / $states.Count), $help[$grp.Name]) -ForegroundColor $color
+    }
+    $periods = Get-ServicePeriods $Rows ([Math]::Max(60, $IntervalSec * 4)) $Key
+    Write-Host "  Периодов, когда не работал (DOWN) или работал частично (PARTIAL, от $($Cfg.ReportMinLoss) циклов): $($periods.Count)"
+    foreach ($period in $periods | Select-Object -Last 20) {
+        Write-Host ('    {0} - {1}  {2,10}  {3,-20} {4}' -f $period.Start.Substring(5), $period.End.Substring(11), [timespan]::FromSeconds($period.DurationSec).ToString('d\.hh\:mm\:ss'),
+            $period.Verdict, $period.Sample) -ForegroundColor Yellow
+    }
+}
+
 function Read-CycleRows([datetime]$From, [string[]]$Paths = @()) {
     # строки cycles_*.csv с $From, по времени, с полем Ts и вердиктом без IPV6 (данные старых версий)
-    if (-not $Paths.Count) { $Paths = @(Get-ChildItem $OutDir -Filter 'cycles_*.csv' -File | Sort-Object Name | ForEach-Object FullName) }
+    if (-not $Paths.Count) {
+        # файлы раньше $From не читаем: дата - в имени файла
+        $fromKey = $From.ToString('yyyyMMdd')
+        $Paths = @(Get-ChildItem $OutDir -Filter 'cycles_*.csv' -File | Where-Object { $_.Name -notmatch '^cycles_(\d{8})' -or $Matches[1] -ge $fromKey } |
+                Sort-Object Name | ForEach-Object FullName)
+    }
     $rows = @($Paths | ForEach-Object { Import-Csv $_ } | ForEach-Object {
             $_ | Add-Member -NotePropertyName Ts -NotePropertyValue ([datetime]::ParseExact($_.Time, 'yyyy-MM-dd HH:mm:ss', $null)) -Force
             $_.Verdict = ConvertTo-MainVerdict $_.Verdict
@@ -1885,6 +2256,7 @@ function Show-Report([datetime]$From, [switch]$Brief) {
     }
 
     Show-Ipv6Report $rows
+    foreach ($key in $ServiceNames.Keys) { Show-ServiceReport $rows $key }
 
     Write-Host "`nСобытия монитора (линк, маршрут, внешний IP, сон, старт/стоп):" -ForegroundColor Cyan
     if (Test-Path $EventsFile) {
@@ -1935,8 +2307,9 @@ function Save-Report([datetime]$From, [string]$Path = '') {
 #   hourly.csv    - строка на час: сколько минут мониторинг работал и сколько из них были сбои ("когда чаще ломается")
 #   incidents.csv - строка на сбой: начало, конец, длительность, вердикт, пример ошибок
 #   spans.csv     - когда мониторинг работал (для ленты времени: всё остальное - "нет данных")
+# основные участки; доп. сервисы добавляются в сводку свои (Get-RowServices): <ключ>_Pct, _CheckedMin, _DownMin, _PartialMin
 $HistoryCats = @('GW', 'ISP', 'DNS', 'RU_PING', 'RU_HTTP', 'INTL_PING', 'INTL_HTTP', 'CF_HTTP', 'CF_BIG', 'STEAM_HTTP', 'STEAM_CM')
-$ReportEventTypes = 'LINK|ROUTE_CHANGE|PUBLIC_IP|START|STOP|WAIT|RESUME|PAUSE|CONTINUE|ERROR'
+$ReportEventTypes = (@('LINK', 'ROUTE_CHANGE', 'PUBLIC_IP', 'START', 'STOP', 'WAIT', 'RESUME', 'PAUSE', 'CONTINUE', 'ERROR', 'CSV') + @($ServiceNames.Keys)) -join '|'
 
 function Get-VerdictClass([string]$Verdict) {
     # OK / LOSS (потери, шум) / SOFT (Cloudflare, Steam) / HARD (сеть, роутер, провайдер, DNS, зарубеж) / NO_DATA
@@ -1972,6 +2345,9 @@ function Get-DayStats($Rows, [int]$GapSec) {
     $catOk = @{}
     $catAll = @{}
     $ipv6Count = [ordered]@{ OK = 0; NO_ADDR = 0; DOWN = 0; PARTIAL = 0 }
+    $services = Get-RowServices $Rows
+    $sideSec = @{}
+    foreach ($key in $services) { $sideSec[$key] = @{ OK = 0.0; DOWN = 0.0; PARTIAL = 0.0 } }
     foreach ($row in $Rows) {
         $cls = Get-VerdictClass $row.Verdict
         if (-not $total.ContainsKey($cls)) { continue }
@@ -1979,10 +2355,13 @@ function Get-DayStats($Rows, [int]$GapSec) {
         $hour = $row.Ts.Hour
         if (-not $hours.ContainsKey($hour)) { $hours[$hour] = @{ OK = 0.0; LOSS = 0.0; SOFT = 0.0; HARD = 0.0 } }
         $hours[$hour][$cls] += $row.Sec
-        foreach ($cat in $HistoryCats) {
+        foreach ($cat in @($HistoryCats) + $services) {
             if ("$($row.$cat)" -match '^(\d+)/(\d+)') { $catOk[$cat] += [int]$Matches[1]; $catAll[$cat] += [int]$Matches[2] }
         }
         if ($state = Get-Ipv6State $row) { $ipv6Count[$state]++ }
+        foreach ($key in $services) {
+            if ($sideState = Get-ServiceState $row $key) { $sideSec[$key][$sideState] += $row.Sec }
+        }
     }
 
     $rawIncidents = Get-Incidents $Rows $GapSec
@@ -2037,6 +2416,17 @@ function Get-DayStats($Rows, [int]$GapSec) {
     foreach ($state in $ipv6Count.Keys) {
         $daily["V6_$state"] = if ($ipv6Total) { Format-Num (100 * $ipv6Count[$state] / $ipv6Total) } else { '' }
     }
+    # доп. сервисы: доля успешных проверок, сколько минут проверялся, сколько из них не работал / работал частично;
+    # периоды без них - в общий список инцидентов с классом SIDE (основные сбои и доступность их не учитывают)
+    foreach ($key in $services) {
+        $sec = $sideSec[$key]
+        $daily["${key}_Pct"] = if ($catAll[$key]) { Format-Num (100 * $catOk[$key] / $catAll[$key]) } else { '' }
+        $daily["${key}_CheckedMin"] = Format-Num (($sec.OK + $sec.DOWN + $sec.PARTIAL) / 60)
+        $daily["${key}_DownMin"] = Format-Num ($sec.DOWN / 60)
+        $daily["${key}_PartialMin"] = Format-Num ($sec.PARTIAL / 60)
+        $incidents = @(@($incidents) + (Get-ServicePeriods $Rows $GapSec $key))
+    }
+    $incidents = @($incidents | Sort-Object Start)
 
     $weekday = (([int]$Rows[0].Ts.DayOfWeek + 6) % 7) + 1      # 1 = понедельник ... 7 = воскресенье
     $hourly = @(foreach ($hour in $hours.Keys | Sort-Object) {
@@ -2057,7 +2447,21 @@ function Get-DayStats($Rows, [int]$GapSec) {
 function Save-HistoryRows([string]$Name, $Rows) {
     $items = @($Rows)
     if (-not $items.Count) { return }
-    $items | Export-Csv -Path (Join-Path $HistoryDir $Name) -Append -NoTypeInformation -Encoding utf8
+    $path = Join-Path $HistoryDir $Name
+    if (Test-Path $path) {
+        $header = @(((Get-Content $path -TotalCount 1) -split ',') | ForEach-Object { $_.Trim('"') })
+        $newColumns = @($items[0].PSObject.Properties.Name | Where-Object { $_ -notin $header })
+        if ($newColumns.Count) {
+            # новая версия добавила колонки (например, Apple Music): переписываем файл с общим заголовком,
+            # у старых строк новые колонки пустые. Через временный файл, чтобы не потерять историю при сбое
+            $tmp = "$path.tmp"
+            @(Import-Csv $path) + $items | Select-Object (@($header) + $newColumns) | Export-Csv -Path $tmp -NoTypeInformation -Encoding utf8
+            Move-Item $tmp $path -Force
+            return
+        }
+        $items = @($items | Select-Object $header)
+    }
+    $items | Export-Csv -Path $path -Append -NoTypeInformation -Encoding utf8
 }
 
 function Update-History {
@@ -2128,12 +2532,14 @@ function Get-History([datetime]$From) {
     }
 }
 
-function Get-ReportEvents([datetime]$From) {
-    # события events.log для HTML-отчёта (старт/стоп, сон, линк, маршрут, внешний IP)
+function Get-ReportEvents([datetime]$From, [datetime]$To = [datetime]::MaxValue, [string]$Types = $ReportEventTypes) {
+    # события events.log для HTML-отчёта: по умолчанию старт/стоп, сон, линк, маршрут, внешний IP, доп. сервисы;
+    # подробный отчёт за день берёт все типы (вердикты, трассировки, уведомления)
     if (-not (Test-Path $EventsFile)) { return , @() }
     $fromKey = $From.ToString('yyyy-MM-dd HH:mm:ss')
+    $toKey = $To.ToString('yyyy-MM-dd HH:mm:ss')
     $events = @(Get-Content $EventsFile | ForEach-Object {
-            if ($_ -match "^(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d) ($ReportEventTypes)\b ?(.*)$" -and $Matches[1] -ge $fromKey) {
+            if ($_ -match "^(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d) ($Types)\b ?(.*)$" -and $Matches[1] -ge $fromKey -and $Matches[1] -lt $toKey) {
                 [pscustomobject]@{ Time = $Matches[1]; Type = $Matches[2]; Text = $Matches[3] }
             }
         })
@@ -2147,41 +2553,120 @@ function Get-LatestRow {
     $row = Import-Csv $file.FullName | Select-Object -Last 1
     if (-not $row) { return $null }
     $verdict = ConvertTo-MainVerdict $row.Verdict
-    return [pscustomobject]@{ Time = $row.Time; Verdict = $verdict; Class = Get-VerdictClass $verdict; Fails = $row.Fails; Ipv6 = Get-Ipv6State $row }
+    return [pscustomobject]@{
+        Time = $row.Time; Verdict = $verdict; Class = Get-VerdictClass $verdict; Fails = $row.Fails
+        Ipv6 = Get-Ipv6State $row
+        Side = @(foreach ($key in $ServiceNames.Keys) {
+                if ($state = Get-ServiceState $row $key) { [pscustomobject]@{ Name = $ServiceNames[$key]; State = $state } }
+            })
+    }
 }
 
 function Save-HtmlReport([int]$Period = 30, [switch]$Open) {
     # HTML-отчёт одним файлом (без интернета): лента времени, сбои по дням, когда чаще ломается, IPv6, инциденты
-    if (-not (Test-Path $ReportTemplate)) { throw "Нет шаблона отчёта: $ReportTemplate (должен лежать рядом с netmon.ps1)" }
     Update-History
     $from = (Get-Date).Date.AddDays(1 - $Period)
     $history = Get-History $from
     if (-not $history.Daily.Count) { Write-Host "Нет данных мониторинга за последние $Period дн. в $OutDir" -ForegroundColor Yellow; return $null }
 
+    $data = New-ReportData 'period' $from (Get-Date).Date $Period
+    $data.current = Get-LatestRow
+    $data.daily = @($history.Daily)
+    $data.hourly = @($history.Hourly)
+    $data.incidents = @($history.Incidents)
+    $data.spans = @($history.Spans)
+    $data.events = Get-ReportEvents $from      # функция отдаёт массив целиком (return , ...): без @(), иначе он вложится
+    $path = Write-HtmlReport $data ('report_{0:yyyyMMdd_HHmmss}.html' -f (Get-Date))
+    Write-Host "HTML-отчёт за $Period дн.: $path" -ForegroundColor Green
+    if ($Open) { Invoke-Item $path }
+    return $path
+}
+
+function New-ReportData([string]$Kind, [datetime]$From, [datetime]$To, [int]$Period) {
+    # общая часть данных HTML-отчёта: период, справочники, названия участков
     $catNames = [ordered]@{}
-    foreach ($cat in $HistoryCats) { $catNames[$cat] = $CatNames[$cat] }
-    $data = [ordered]@{
+    foreach ($cat in @($HistoryCats) + @($ServiceNames.Keys)) { $catNames[$cat] = $CatNames[$cat] }
+    return [ordered]@{
+        mode        = $Kind
         generated   = '{0:yyyy-MM-dd HH:mm:ss}' -f (Get-Date)
-        from        = $from.ToString('yyyy-MM-dd')
-        to          = (Get-Date).ToString('yyyy-MM-dd')
+        from        = $From.ToString('yyyy-MM-dd')
+        to          = $To.ToString('yyyy-MM-dd')
         period      = $Period
         interval    = $IntervalSec
         verdictHelp = $VerdictHelp
         ipv6Help    = $Ipv6Help
+        services    = @(foreach ($key in $ServiceNames.Keys) { [ordered]@{ key = $key; name = $ServiceNames[$key]; help = Get-ServiceHelp $key } })
         catNames    = $catNames
-        current     = Get-LatestRow
-        daily       = @($history.Daily)
-        hourly      = @($history.Hourly)
-        incidents   = @($history.Incidents)
-        spans       = @($history.Spans)
-        events      = @(Get-ReportEvents $from)
+        current     = $null
+        daily       = @()
+        hourly      = @()
+        incidents   = @()
+        spans       = @()
+        events      = @()
     }
-    $json = (ConvertTo-Json -InputObject $data -Depth 6 -Compress).Replace('</', '<\/')
+}
+
+function Write-HtmlReport($Data, [string]$FileName) {
+    # данные -> шаблон -> data\reports\$FileName; возвращает путь
+    if (-not (Test-Path $ReportTemplate)) { throw "Нет шаблона отчёта: $ReportTemplate (должен лежать рядом с netmon.ps1)" }
+    $json = (ConvertTo-Json -InputObject $Data -Depth 8 -Compress).Replace('</', '<\/')
     $html = (Get-Content $ReportTemplate -Raw -Encoding utf8).Replace('__NETMON_DATA__', $json)
     New-Item -ItemType Directory -Force -Path $ReportsDir | Out-Null
-    $path = Join-Path $ReportsDir ('report_{0:yyyyMMdd_HHmmss}.html' -f (Get-Date))
+    $path = Join-Path $ReportsDir $FileName
     Set-Content -Path $path -Value $html -Encoding utf8
-    Write-Host "HTML-отчёт за $Period дн.: $path" -ForegroundColor Green
+    return $path
+}
+
+function Get-DayTraces($Events) {
+    # трассировки дня по событиям TRACE: время, цель, причина (флаг вердикта), имя файла и сам текст tracert
+    $flagPattern = (@($VerdictHelp.Keys) + @($ServiceNames.Keys) | Sort-Object Length -Descending) -join '|'
+    $traces = @(foreach ($evt in $Events | Where-Object Type -EQ 'TRACE' | Select-Object -Last 100) {
+            if ($evt.Text -notmatch '^(\S+) -> (.+)$') { continue }
+            $target = $Matches[1]
+            $file = $Matches[2].Trim()
+            $name = Split-Path $file -Leaf
+            $reason = if ($name -match "^\d{8}_\d{6}_($flagPattern)_") { $Matches[1] } else { '' }
+            $localFile = Join-Path $TracesDir $name      # папку данных могли перенести: ищем по имени в текущей
+            $text = if (Test-Path $localFile) { Get-Content $localFile -Raw -Encoding utf8 } else { '' }
+            if ($text.Length -gt 6000) { $text = $text.Substring(0, 6000) }
+            [pscustomobject]@{ Time = $evt.Time; Target = $target; Reason = $reason; Name = $name; Text = "$text".Trim() }
+        })
+    return , $traces
+}
+
+function Save-DayHtmlReport([datetime]$Day = (Get-Date).Date, [switch]$Open) {
+    # Подробный HTML-отчёт за один день по сырым cycles_*.csv (есть RetentionDays дней): каждая проверка
+    # по участкам, задержки, все события дня, трассировки с текстом
+    $Day = $Day.Date
+    $files = @(Get-ChildItem $OutDir -Filter ('cycles_{0:yyyyMMdd}*.csv' -f $Day) -File | Sort-Object Name | ForEach-Object FullName)
+    $rows = if ($files.Count) { Read-CycleRows $Day $files } else { @() }
+    $rows = @($rows | Where-Object { $_.Ts -lt $Day.AddDays(1) })
+    if (-not $rows.Count) { throw ('Нет данных мониторинга за {0:yyyy-MM-dd} в {1} (сырые данные хранятся {2} дн.)' -f $Day, $OutDir, $Retention) }
+    $gapSec = [Math]::Max(60, $IntervalSec * 4)
+    Add-RowWeights $rows $gapSec
+    $stats = Get-DayStats $rows $gapSec
+
+    $data = New-ReportData 'day' $Day $Day 1
+    if ($Day -eq (Get-Date).Date) { $data.current = Get-LatestRow }
+    $data.daily = @($stats.Daily)
+    $data.hourly = @($stats.Hourly)
+    $data.incidents = @($stats.Incidents)
+    $data.spans = @($stats.Spans)
+    $allEvents = Get-ReportEvents $Day $Day.AddDays(1) '[A-Z_]+'
+    $data.events = $allEvents
+    $data.traces = Get-DayTraces $allEvents
+    # полосы: основные участки, IPv6 и доп. сервисы, которые есть в данных дня или включены сейчас
+    $laneCats = @($RowCats | Where-Object { $_ -notin $ServiceNames.Keys }) + (Get-RowServices $rows)
+    $laneNames = [ordered]@{}
+    foreach ($cat in $laneCats) { $laneNames[$cat] = $CatNames[$cat] }
+    $data.laneNames = $laneNames
+    $data.gapSec = $gapSec
+    # цикл: [секунда от полуночи, вердикт, ячейки категорий в порядке $laneCats..., ошибки]
+    $data.cycles = @(foreach ($row in $rows) {
+            , (@([int]$row.Ts.TimeOfDay.TotalSeconds, $row.Verdict) + @(foreach ($cat in $laneCats) { "$($row.$cat)" }) + @("$($row.Fails)"))
+        })
+    $path = Write-HtmlReport $data ('report_day_{0:yyyyMMdd}_{1:yyyyMMdd_HHmmss}.html' -f $Day, (Get-Date))
+    Write-Host ('Подробный HTML-отчёт за {0:yyyy-MM-dd}: {1}' -f $Day, $path) -ForegroundColor Green
     if ($Open) { Invoke-Item $path }
     return $path
 }
@@ -2210,6 +2695,7 @@ function Show-Menu {
         $retentionText = if ($Retention -gt 0) { "старше $Retention дн." } else { 'отключена' }
         Write-Host "  11 Очистить старые данные ($retentionText; при мониторинге - автоматически раз в сутки)"
         Write-Host '  12 HTML-отчёт за N дней: лента времени, графики, когда чаще ломается (откроется в браузере)'
+        Write-Host '  13 Подробный HTML-отчёт за день: каждая проверка по участкам, задержки, трассировки'
         Write-Host '  0  Выход'
         $choice = (Read-Host 'Выберите пункт').Trim()
         try {
@@ -2226,6 +2712,7 @@ function Show-Menu {
                 '10' { Invoke-Item $OutDir }
                 '11' { Invoke-Cleanup $Retention -Loud }
                 '12' { $null = Save-HtmlReport (Read-Number 'За сколько последних дней' 30) -Open }
+                '13' { $null = Save-DayHtmlReport (Read-Day) -Open }
                 '0' { return }
                 default { Write-Host 'Нет такого пункта' -ForegroundColor Yellow; continue }
             }
@@ -2252,6 +2739,7 @@ try {
             if ($Out) { $null = Save-Report $from $Out } else { Show-Report $from }
         }
         'Html' { $null = Save-HtmlReport $Days -Open }
+        'HtmlDay' { $null = Save-DayHtmlReport $Date -Open }
         'Monitor' { Start-Monitor $DurationMin }
         'Tray' { Start-TrayMonitor }
         'AutostartOn' { Enable-Autostart }
