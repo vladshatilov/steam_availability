@@ -31,6 +31,7 @@
   --heat-4: #1b64be;
   --heat-5: #0e3d7e;
   --chip: #f1f1f1;
+  --series: #257de0;
 }
 @media (prefers-color-scheme: dark) {
   :root:not([data-theme="light"]) {
@@ -53,6 +54,7 @@
     --heat-4: #84b9f3;
     --heat-5: #cce3fd;
     --chip: #262626;
+    --series: #338ced;
   }
 }
 :root[data-theme="dark"] {
@@ -75,6 +77,7 @@
   --heat-4: #84b9f3;
   --heat-5: #cce3fd;
   --chip: #262626;
+  --series: #338ced;
 }
 * { box-sizing: border-box; }
 body {
@@ -187,6 +190,35 @@ dl.help dd { margin: 0; color: var(--text2); }
   box-shadow: 0 4px 16px rgba(0, 0, 0, .18); padding: 8px 10px; font-size: 12px; display: none;
 }
 #tip b { font-weight: 600; }
+
+/* подробный отчёт за день: дорожки по участкам */
+.range { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin: 8px 0 12px; }
+.range .muted { font-size: 12px; margin-left: 4px; }
+.lanes .tl-axis, .lanes .lane { grid-template-columns: 170px 1fr; }
+.lane { display: grid; align-items: center; gap: 8px; margin-top: 3px; }
+.lane .name { font-size: 12px; color: var(--text2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.lane.verdict .name { color: var(--text); font-weight: 600; }
+.lane .track { height: 16px; cursor: zoom-in; }
+.lane.sep { margin-top: 10px; }
+.seg.ok { background: var(--ok-tint); } .seg.part { background: var(--loss); } .seg.fail { background: var(--hard); }
+.seg.na { background: var(--neutral); opacity: .35; } .seg.none { background: var(--chip); }
+.seg.OK { background: var(--ok-tint); }
+.sparks { position: relative; }
+.spark { display: grid; grid-template-columns: 170px 1fr 92px; gap: 8px; align-items: center; margin-top: 6px; }
+.spark .name { font-size: 12px; color: var(--text2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.spark .plot { position: relative; height: 44px; border-bottom: 1px solid var(--axis); }
+.spark svg { position: absolute; inset: 0; width: 100%; height: 100%; overflow: visible; }
+.spark .line { fill: none; stroke: var(--series); stroke-width: 2; vector-effect: non-scaling-stroke; stroke-linejoin: round; }
+.spark .area { fill: var(--series); opacity: .12; stroke: none; }
+.spark .failtick { fill: var(--hard); }
+.spark .stat { font-size: 11px; color: var(--text2); text-align: right; font-variant-numeric: tabular-nums; line-height: 1.3; }
+.spark .ymax { position: absolute; right: 2px; top: -2px; font-size: 10px; color: var(--text2); background: var(--surface); padding: 0 2px; }
+.spark .cursor { position: absolute; top: 0; bottom: 0; width: 1px; background: var(--text2); display: none; pointer-events: none; }
+.sparks.hover .cursor { display: block; }
+.trace-list details { border-bottom: 1px solid var(--grid); padding: 6px 0; }
+.trace-list summary { cursor: pointer; font-size: 13px; }
+.trace-list pre { margin: 8px 0 0; padding: 8px; background: var(--chip); border-radius: 6px; overflow-x: auto; font-size: 12px; line-height: 1.35; }
+.hidden { display: none !important; }
 @media (max-width: 640px) {
   .tl-axis, .tl-row { grid-template-columns: 52px 1fr; }
   .heat { grid-template-columns: 30px repeat(24, minmax(0, 1fr)); gap: 1px; }
@@ -202,21 +234,48 @@ dl.help dd { margin: 0; color: var(--text2); }
 
   <div class="tiles" id="tiles"></div>
 
-  <section class="card" id="timeline-card">
+  <section class="card day-only hidden" id="lanes-card">
+    <h2>Подробно по участкам</h2>
+    <p class="sub">Каждая строка - участок, по которому идут проверки, каждый отрезок - циклы подряд с одним результатом. Наведите, чтобы увидеть время, задержку и ошибки; щелчок приближает час вокруг этого места.</p>
+    <div class="range" id="range"></div>
+    <div class="legend" id="lanes-legend"></div>
+    <div class="lanes" id="lanes"></div>
+  </section>
+
+  <section class="card day-only hidden" id="latency-card">
+    <h2>Время ответа</h2>
+    <p class="sub">Средняя задержка успешных проверок; у каждого участка своя шкала (справа - медиана и 95-й процентиль за выбранный отрезок). Красные риски внизу - циклы, когда участок не ответил совсем. Период - тот же, что выбран выше.</p>
+    <div class="sparks" id="sparks"></div>
+  </section>
+
+  <section class="card day-only hidden">
+    <h2>Участки за день</h2>
+    <p class="sub">Сколько проверок прошло, задержки и самые частые ошибки по каждому участку.</p>
+    <div class="table-wrap"><table id="cat-day"></table></div>
+  </section>
+
+  <section class="card day-only hidden">
+    <h2>По часам</h2>
+    <p class="sub">Сколько минут в каждом часе была проблема.</p>
+    <div class="legend" id="hours-legend"></div>
+    <div id="hours-chart"></div>
+  </section>
+
+  <section class="card period-only" id="timeline-card">
     <h2>Лента времени</h2>
     <p class="sub">Каждая строка - сутки. Наведите на отрезок, чтобы увидеть подробности; щелчок по дню показывает его сбои в таблице ниже.</p>
     <div class="legend" id="tl-legend"></div>
     <div id="timeline"></div>
   </section>
 
-  <section class="card">
+  <section class="card period-only">
     <h2>Сбои по дням</h2>
     <p class="sub">Сколько минут в день была проблема. Потери (LOSS) - короткие одиночные сбои отдельных проверок, не полный отказ.</p>
     <div class="legend" id="daily-legend"></div>
     <div id="daily-chart"></div>
   </section>
 
-  <section class="card">
+  <section class="card period-only">
     <h2>Когда чаще ломается</h2>
     <p class="sub">Доля времени со сбоями (сеть, провайдер, Cloudflare, Steam; без потерь LOSS) по дням недели и часам. Учитывается только время, когда мониторинг работал.</p>
     <div id="heatmap"></div>
@@ -228,18 +287,21 @@ dl.help dd { margin: 0; color: var(--text2); }
     <div class="table-wrap"><table id="types"></table></div>
   </section>
 
-  <section class="card">
+  <section class="card period-only">
     <h2>Доступность участков по дням</h2>
     <p class="sub">Доля успешных проверок. Наведите на заголовок колонки, чтобы увидеть, что проверяется.</p>
     <div class="table-wrap"><table id="cats"></table></div>
   </section>
 
-  <section class="card" id="ipv6-card">
+  <section class="card period-only" id="ipv6-card">
     <h2>IPv6 (дополнительно)</h2>
     <p class="sub">На вердикт и уведомления не влияет. Показывает, как у вас ведёт себя IPv6.</p>
     <div class="legend" id="ipv6-legend"></div>
     <div id="ipv6-chart"></div>
   </section>
+
+  <!-- доп. сервисы (Apple Music и включённые в SideServices): карточка на каждый, у которого есть данные -->
+  <div id="side-cards"></div>
 
   <section class="card">
     <h2>Инциденты</h2>
@@ -248,9 +310,16 @@ dl.help dd { margin: 0; color: var(--text2); }
     <p class="muted" id="inc-count"></p>
   </section>
 
+  <section class="card day-only hidden">
+    <h2>Трассировки</h2>
+    <p class="sub">tracert, которые мониторинг сам запустил в начале сбоев, до адресов, что не ответили. Щёлкните, чтобы раскрыть маршрут.</p>
+    <div class="trace-list" id="traces"></div>
+  </section>
+
   <section class="card">
     <h2>События мониторинга</h2>
-    <p class="sub">Старт и остановка, выход из сна, линк, смена маршрута и внешнего IP. Хранятся столько же, сколько сырые данные.</p>
+    <p class="sub" id="events-sub">Старт и остановка, выход из сна, линк, смена маршрута и внешнего IP, доп. сервисы (Apple Music и др.). Хранятся столько же, сколько сырые данные.</p>
+    <div class="filters day-only hidden"><input type="search" id="events-search" placeholder="Поиск: тип события, адрес, вердикт"></div>
     <div class="table-wrap"><table id="events"></table></div>
   </section>
 
@@ -267,8 +336,16 @@ dl.help dd { margin: 0; color: var(--text2); }
   'use strict';
   const data = JSON.parse(document.getElementById('netmon-data').textContent);
   const arr = (value) => (Array.isArray(value) ? value : value ? [value] : []);
-  const daily = arr(data.daily), hourly = arr(data.hourly), incidents = arr(data.incidents);
+  const daily = arr(data.daily), hourly = arr(data.hourly), allIncidents = arr(data.incidents);
   const spans = arr(data.spans), events = arr(data.events);
+  // периоды без доп. сервисов лежат в инцидентах с классом SIDE (вердикт <ключ>_DOWN / _PARTIAL): в основные сбои не входят
+  const isSide = (inc) => inc.Class === 'SIDE' || inc.Class === 'APPLE';
+  const incidents = allIncidents.filter((inc) => !isSide(inc));
+  const sideIncidents = allIncidents.filter(isSide);
+  const services = arr(data.services);
+  const isDay = data.mode === 'day';
+  document.querySelectorAll(isDay ? '.period-only' : '.day-only').forEach((el) => el.classList.add('hidden'));
+  document.querySelectorAll(isDay ? '.day-only' : '.period-only').forEach((el) => el.classList.remove('hidden'));
 
   const CLASS_LABEL = { OK: 'Норма', LOSS: 'Потери (LOSS)', SOFT: 'Cloudflare / Steam', HARD: 'Сеть / провайдер', NO_DATA: 'Нет данных' };
   const WEEKDAYS = ['Пн', 'Вт', 'Ср', 'Чт', 'Пт', 'Сб', 'Вс'];
@@ -328,8 +405,10 @@ dl.help dd { margin: 0; color: var(--text2); }
   const fromDate = parseTs(data.from), toDate = parseTs(data.to);
   const dayList = [];
   for (let cur = new Date(fromDate); cur <= toDate; cur = new Date(cur.getFullYear(), cur.getMonth(), cur.getDate() + 1)) dayList.push(cur);
-  document.getElementById('subtitle').textContent =
-    `Период ${ddmm(fromDate)}.${fromDate.getFullYear()} - ${ddmm(toDate)}.${toDate.getFullYear()} (${data.period} дн.), сформирован ${data.generated}. Интервал проверок ${data.interval} с.`;
+  if (isDay) document.querySelector('h1').textContent = `netmon: подробный отчёт за ${ddmm(fromDate)}.${fromDate.getFullYear()}`;
+  document.getElementById('subtitle').textContent = isDay
+    ? `${WEEKDAYS[weekdayIdx(fromDate)]}, сформирован ${data.generated}. Интервал проверок ${data.interval} с. Сырые данные - из data\\cycles_${data.from.replace(/-/g, '')}.csv`
+    : `Период ${ddmm(fromDate)}.${fromDate.getFullYear()} - ${ddmm(toDate)}.${toDate.getFullYear()} (${data.period} дн.), сформирован ${data.generated}. Интервал проверок ${data.interval} с.`;
 
   // ---------- плитки ----------
   const totalMon = daily.reduce((sum, row) => sum + num(row.MonitoredMin), 0);
@@ -342,7 +421,7 @@ dl.help dd { margin: 0; color: var(--text2); }
   if (cur) {
     tiles.push(`<div class="tile"><div class="label">Последняя проверка (${esc(cur.Time.slice(5, 16))})</div>
       <div class="value">${badge(cur.Class, cur.Verdict)}</div>
-      <div class="note">${cur.Ipv6 ? `IPv6: ${esc(cur.Ipv6)}` : ''}</div></div>`);
+      <div class="note">${[cur.Ipv6 ? `IPv6: ${esc(cur.Ipv6)}` : '', ...arr(cur.Side).map((svc) => `${esc(svc.Name)}: ${esc(svc.State)}`)].filter(Boolean).join(', ')}</div></div>`);
   }
   tiles.push(`<div class="tile"><div class="label">Доступность за период</div><div class="value">${fmtPct(upWeighted, 2)}</div>
     <div class="note">время без сбоев, пока мониторинг работал</div></div>`);
@@ -392,12 +471,12 @@ dl.help dd { margin: 0; color: var(--text2); }
   // ---------- сбои по дням ----------
   const dailyByDate = Object.fromEntries(daily.map((row) => [row.Date, row]));
   document.getElementById('daily-legend').innerHTML = legendHtml([['HARD', CLASS_LABEL.HARD], ['SOFT', CLASS_LABEL.SOFT], ['LOSS', CLASS_LABEL.LOSS]]);
-  function barChart(container, days, stacksFor, maxValue, unit, tipFor) {
+  function barChart(container, days, stacksFor, maxValue, unit, tipFor, labelFor = ddmm) {
     const niceMax = maxValue > 0 ? maxValue : 1;
     const labelEvery = Math.max(1, Math.ceil(days.length / 15));
     let html = '<div class="bars">';
     for (const frac of [0.5, 1]) {
-      html += `<div class="gridline" style="bottom:${frac * 100}%"><span>${Math.round(niceMax * frac)}${unit}</span></div>`;
+      html += `<div class="gridline" style="bottom:${frac * 100}%"><span>${niceMax < 5 ? +(niceMax * frac).toFixed(1) : Math.round(niceMax * frac)}${unit}</span></div>`;
     }
     for (const day of days) {
       const stacks = stacksFor(day).filter(([, value]) => value > 0);
@@ -405,7 +484,7 @@ dl.help dd { margin: 0; color: var(--text2); }
       html += `<div class="bar" ${tipAttr(tipFor(day))}>${inner}</div>`;
     }
     html += '</div><div class="xlabels">';
-    days.forEach((day, idx) => { html += `<span>${idx % labelEvery === 0 ? ddmm(day) : ''}</span>`; });
+    days.forEach((day, idx) => { html += `<span>${idx % labelEvery === 0 ? labelFor(day) : ''}</span>`; });
     container.innerHTML = `${html}</div>`;
   }
   const dayMinutes = (day) => {
@@ -517,6 +596,338 @@ dl.help dd { margin: 0; color: var(--text2); }
       });
   }
 
+  // ---------- доп. сервисы ----------
+  services.forEach((svc) => {
+    const key = svc.key, name = svc.name, help = svc.help || {};
+    const periods = sideIncidents.filter((inc) => String(inc.Verdict).replace(/_(DOWN|PARTIAL)$/, '') === key);
+    const col = (row, suffix) => num(row[`${key}_${suffix}`]);
+    if (!periods.length && !daily.some((row) => col(row, 'CheckedMin') > 0)) return;
+    const card = document.createElement('section');
+    card.className = 'card';
+    card.innerHTML = `<h2>${esc(name)} (дополнительно)</h2>
+      <p class="sub">На вердикт и уведомления не влияет. DOWN - не ответил ни один адрес, PARTIAL - часть (в списке - от нескольких циклов подряд).</p>
+      ${isDay ? '' : '<div class="legend"></div><div class="side-chart"></div>'}
+      <div class="table-wrap"><table></table></div>`;
+    document.getElementById('side-cards').appendChild(card);
+    if (!isDay) {
+      card.querySelector('.legend').innerHTML =
+        `<span ${tipAttr(esc(help.DOWN || ''))}>${dot('HARD')}DOWN: не работал</span><span ${tipAttr(esc(help.PARTIAL || ''))}>${dot('LOSS')}PARTIAL: работал частично</span>`;
+      const maxMin = Math.max(0, ...dayList.map((day) => { const row = dailyByDate[dayKey(day)]; return row ? col(row, 'DownMin') + col(row, 'PartialMin') : 0; }));
+      barChart(card.querySelector('.side-chart'), dayList,
+        (day) => { const row = dailyByDate[dayKey(day)]; return row ? [['HARD', col(row, 'DownMin')], ['LOSS', col(row, 'PartialMin')]] : []; },
+        Math.ceil(maxMin / 5) * 5 || 5, ' мин',
+        (day) => {
+          const row = dailyByDate[dayKey(day)];
+          if (!row || !col(row, 'CheckedMin')) return `<b>${WEEKDAYS[weekdayIdx(day)]} ${ddmm(day)}</b><br>${esc(name)} не проверялся`;
+          return `<b>${WEEKDAYS[weekdayIdx(day)]} ${ddmm(day)}</b><br>проверялся ${fmtDur(col(row, 'CheckedMin') * 60)}` +
+            `<br>${dot('HARD')} не работал: ${fmtDur(col(row, 'DownMin') * 60)}<br>${dot('LOSS')} частично: ${fmtDur(col(row, 'PartialMin') * 60)}`;
+        });
+    }
+    const rows = periods.slice().reverse().slice(0, 200);
+    card.querySelector('table').innerHTML = rows.length
+      ? `<thead><tr><th>Начало</th><th>Конец</th><th class="num">Длительность</th><th>Состояние</th><th>Что не отвечало</th></tr></thead><tbody>` +
+        rows.map((inc) => {
+          const state = String(inc.Verdict).slice(key.length + 1);
+          return `<tr><td class="nowrap">${esc(inc.Start.slice(5, 16))}</td><td class="nowrap">${esc(inc.End.slice(11, 16))}</td>` +
+            `<td class="num">${fmtDur(num(inc.DurationSec))}</td><td>${badge(state === 'DOWN' ? 'HARD' : 'LOSS', state)}</td><td class="sample mono">${esc(inc.Sample)}</td></tr>`;
+        }).join('') + '</tbody>'
+      : `<tbody><tr><td class="muted">${esc(name)} всё время работал</td></tr></tbody>`;
+  });
+
+  // ---------- подробный отчёт за день ----------
+  if (isDay) renderDay();
+
+  function renderDay() {
+    const LANES = Object.keys(data.laneNames || {});
+    const SIDE = ['IPV6', ...services.map((svc) => svc.key)];
+    const SHORT = {
+      GW: 'Роутер', ISP: 'Провайдер (1-й узел)', DNS: 'DNS', RU_PING: 'РФ: ping', RU_HTTP: 'РФ: сайты', INTL_PING: 'Зарубеж: ping',
+      INTL_HTTP: 'Зарубеж: сайты', CF_HTTP: 'Cloudflare', CF_BIG: 'Cloudflare 256 КБ', STEAM_HTTP: 'Steam: web', STEAM_CM: 'Steam: CM',
+      IPV6: 'IPv6 (доп.)',
+    };
+    services.forEach((svc) => { SHORT[svc.key] = `${svc.name} (доп.)`; });
+    const STATE_TEXT = { ok: 'всё прошло', part: 'часть проверок не прошла', fail: 'не прошло ничего', na: 'нет IPv6-адреса', none: 'не проверялось' };
+    const gapSec = num(data.gapSec) || Math.max(60, num(data.interval) * 4);
+    const interval = num(data.interval) || 15;
+    const cycles = arr(data.cycles).map((raw) => ({ t: num(raw[0]), verdict: String(raw[1] || 'OK'), cells: raw.slice(2, 2 + LANES.length), fails: String(raw[2 + LANES.length] || '') }));
+    cycles.sort((left, right) => left.t - right.t);
+    cycles.forEach((cyc, idx) => {
+      const next = cycles[idx + 1];
+      const delta = next ? next.t - cyc.t : interval;
+      cyc.dur = delta >= 0 && delta <= gapSec ? delta : interval;
+    });
+    const dayStart = fromDate.getTime();
+    const hms = (sec) => { const whole = Math.max(0, Math.round(sec)); return `${pad(Math.floor(whole / 3600) % 25)}:${pad(Math.floor(whole / 60) % 60)}:${pad(whole % 60)}`; };
+    const hm = (sec) => hms(sec).slice(0, 5);
+    const parseCell = (text) => {
+      const value = String(text == null ? '' : text);
+      if (value === 'noaddr') return { state: 'na' };
+      const match = /^(\d+)\/(\d+)(?: (\d+)ms)?/.exec(value);
+      if (!match) return null;
+      const okCount = +match[1], total = +match[2];
+      return { state: okCount === total ? 'ok' : okCount === 0 ? 'fail' : 'part', ok: okCount, total, ms: match[3] === undefined ? null : +match[3] };
+    };
+    const catErrors = (fails, cat) => fails.split('; ').filter((item) => item.startsWith(`${cat}:`)).map((item) => item.slice(cat.length + 1));
+    const errCode = (item) => item.replace(/^.*?=/, '').replace(/@\d+$/, '');
+    const verdictClass = (verdict) => {
+      const flags = verdict.split('+');
+      if (verdict === 'OK') return 'OK';
+      if (['LINK_DOWN', 'LAN_ROUTER', 'PROVIDER_EDGE', 'PROVIDER_UPSTREAM', 'PROVIDER', 'DNS', 'INTL_DOWN'].includes(flags[0])) return 'HARD';
+      return flags.some((flag) => flag !== 'LOSS') ? 'SOFT' : 'LOSS';
+    };
+
+    // разбор ячеек: CF_BIG качается раз в N циклов - между проверками держим последний результат
+    const parsed = LANES.map((cat) => {
+      let carry = null;
+      return cycles.map((cyc) => {
+        const cell = parseCell(cyc.cells[LANES.indexOf(cat)]);
+        if (cell) { carry = cell; return cell; }
+        if (cat === 'CF_BIG' && carry) return { ...carry, carried: true };
+        return { state: 'none' };
+      });
+    });
+
+    // отрезки: подряд идущие циклы с одним ключом без дыры в данных
+    function buildSegs(keyFor) {
+      const segs = [];
+      cycles.forEach((cyc, idx) => {
+        const key = keyFor(idx);
+        if (key == null) return;
+        const last = segs[segs.length - 1];
+        if (last && last.key === key && Math.abs(last.end - cyc.t) < 1) { last.end = cyc.t + cyc.dur; last.last = idx; } else segs.push({ key, start: cyc.t, end: cyc.t + cyc.dur, first: idx, last: idx });
+      });
+      return segs;
+    }
+    function laneTip(cat, laneIdx, seg) {
+      let okSum = 0, totalSum = 0, msSum = 0, msCount = 0;
+      const errs = new Map();
+      for (let idx = seg.first; idx <= seg.last; idx++) {
+        const cell = parsed[laneIdx][idx];
+        if (cell.carried) continue;
+        if (cell.total) { okSum += cell.ok; totalSum += cell.total; }
+        if (cell.ms != null) { msSum += cell.ms; msCount += 1; }
+        for (const item of catErrors(cycles[idx].fails, cat)) errs.set(item, (errs.get(item) || 0) + 1);
+      }
+      const errList = [...errs.entries()].sort((left, right) => right[1] - left[1]).slice(0, 5);
+      return `<b>${esc(data.laneNames[cat] || cat)}</b><br>${hms(seg.start)} - ${hms(seg.end)}, ${fmtDur(seg.end - seg.start)}, циклов: ${seg.last - seg.first + 1}` +
+        `<br>${esc(STATE_TEXT[seg.key] || seg.key)}${totalSum ? ` (успешно ${okSum} из ${totalSum})` : ''}` +
+        (msCount ? `<br>средняя задержка: ${Math.round(msSum / msCount)} мс` : '') +
+        (cat === 'CF_BIG' ? '<br><span class="muted">качается раз в несколько циклов, между проверками показан последний результат</span>' : '') +
+        (errList.length ? `<br><br><span class="mono">${errList.map(([item, count]) => `${esc(item)}${count > 1 ? ` ×${count}` : ''}`).join('<br>')}</span>` : '');
+    }
+    const verdictSegs = buildSegs((idx) => cycles[idx].verdict);
+    const laneSegs = LANES.map((cat, laneIdx) => buildSegs((idx) => parsed[laneIdx][idx].state));
+
+    // окно просмотра (секунды от полуночи)
+    const lastT = cycles.length ? cycles[cycles.length - 1].t + cycles[cycles.length - 1].dur : 86400;
+    const view = { from: 0, to: 86400, preset: 'day' };
+    const PRESETS = [['day', 'Весь день', 0], ['h6', 'Последние 6 ч', 6], ['h3', '3 ч', 3], ['h1', '1 ч', 1]];
+    function setPreset(key) {
+      const hours = (PRESETS.find((item) => item[0] === key) || PRESETS[0])[2];
+      view.preset = key;
+      if (!hours) { view.from = 0; view.to = 86400; } else { view.to = Math.min(86400, Math.max(lastT, hours * 3600)); view.from = Math.max(0, view.to - hours * 3600); }
+      render();
+    }
+    function setWindow(from, to) {
+      const len = to - from;
+      view.from = Math.max(0, Math.min(from, 86400 - len));
+      view.to = view.from + len;
+      view.preset = '';
+      render();
+    }
+    const rangeEl = document.getElementById('range');
+    rangeEl.addEventListener('click', (evt) => {
+      const btn = evt.target.closest('button');
+      if (!btn) return;
+      if (btn.dataset.preset) setPreset(btn.dataset.preset);
+      else if (btn.dataset.shift) { const len = view.to - view.from; setWindow(view.from + Math.sign(+btn.dataset.shift) * len / 2, view.from + Math.sign(+btn.dataset.shift) * len / 2 + len); }
+    });
+
+    const segInView = (seg) => seg.end > view.from && seg.start < view.to;
+    const segStyle = (seg) => {
+      const len = view.to - view.from;
+      const left = Math.max(0, (seg.start - view.from) / len), right = Math.min(1, (seg.end - view.from) / len);
+      return `left:${(left * 100).toFixed(3)}%;width:${((right - left) * 100).toFixed(3)}%`;
+    };
+    function axisHtml() {
+      const len = view.to - view.from;
+      const step = len <= 3600 ? 300 : len <= 3 * 3600 ? 900 : len <= 6 * 3600 ? 1800 : len <= 12 * 3600 ? 3600 : 3 * 3600;
+      const ticks = [];
+      for (let sec = Math.ceil(view.from / step) * step; sec <= view.to; sec += step) ticks.push(sec);
+      return { step, ticks, html: `<div class="tl-axis"><div></div><div class="ticks">${ticks.map((sec) => `<span style="left:${((sec - view.from) / len * 100).toFixed(3)}%">${hm(sec)}</span>`).join('')}</div></div>` };
+    }
+
+    function render() {
+      rangeEl.innerHTML = PRESETS.map(([key, text]) => `<button type="button" class="chip" data-preset="${key}" aria-pressed="${view.preset === key}">${esc(text)}</button>`).join('') +
+        `<button type="button" class="chip" data-shift="-1" aria-label="раньше">&larr;</button><button type="button" class="chip" data-shift="1" aria-label="позже">&rarr;</button>` +
+        `<span class="muted">${hm(view.from)} - ${hm(view.to)}</span>`;
+      const axis = axisHtml();
+      const len = view.to - view.from;
+      const grid = axis.ticks.filter((sec) => sec > view.from && sec < view.to).map((sec) => `<div class="grid" style="left:${((sec - view.from) / len * 100).toFixed(3)}%"></div>`).join('');
+      let html = axis.html;
+      html += `<div class="lane verdict"><div class="name" title="Итог цикла: вердикт">Вердикт</div><div class="track">${grid}` +
+        verdictSegs.filter(segInView).map((seg) => {
+          const cyc = cycles[seg.first];
+          const cls = verdictClass(seg.key);
+          const tipHtml = `${badge(cls)} <b>${esc(seg.key)}</b><br>${hms(seg.start)} - ${hms(seg.end)}, ${fmtDur(seg.end - seg.start)}, циклов: ${seg.last - seg.first + 1}` +
+            (seg.key !== 'OK' ? `<br><br>${verdictText(seg.key)}${cyc.fails ? `<br><br><span class="mono">${esc(cyc.fails.slice(0, 300))}</span>` : ''}` : '');
+          return `<div class="seg ${cls}" style="${segStyle(seg)}" ${tipAttr(tipHtml)}></div>`;
+        }).join('') + '</div></div>';
+      LANES.forEach((cat, laneIdx) => {
+        const segs = laneSegs[laneIdx];
+        if (!segs.some((seg) => seg.key !== 'none')) return;
+        html += `<div class="lane${SIDE.includes(cat) && cat === LANES.find((item) => SIDE.includes(item)) ? ' sep' : ''}"><div class="name" title="${esc(data.laneNames[cat] || cat)}">${esc(SHORT[cat] || cat)}</div><div class="track">${grid}` +
+          segs.filter(segInView).map((seg) => `<div class="seg ${seg.key}" style="${segStyle(seg)}" ${tipAttr(laneTip(cat, laneIdx, seg))}></div>`).join('') + '</div></div>';
+      });
+      document.getElementById('lanes').innerHTML = html;
+      renderSparks(axis);
+    }
+    document.getElementById('lanes').addEventListener('click', (evt) => {
+      const track = evt.target.closest('.track');
+      if (!track) return;
+      const rect = track.getBoundingClientRect();
+      const at = view.from + (evt.clientX - rect.left) / rect.width * (view.to - view.from);
+      const len = Math.min(3600, (view.to - view.from) / 2);
+      if (len < 600) return;
+      setWindow(at - len / 2, at + len / 2);
+    });
+    document.getElementById('lanes-legend').innerHTML =
+      `<span><span class="dot" style="background:var(--ok-tint)"></span>всё прошло</span><span>${dot('LOSS')}часть не прошла</span>` +
+      `<span>${dot('HARD')}не прошло ничего</span><span><span class="dot" style="background:var(--neutral);opacity:.35"></span>IPv6: нет адреса</span>` +
+      `<span>${dot('NO_DATA')}мониторинг не работал</span><span class="muted">строка «Вердикт» - в цветах классов сбоев, как в отчёте за период</span>`;
+
+    // ---------- задержки: мини-графики с общей вертикальной линией ----------
+    const sparkCats = LANES.filter((cat, laneIdx) => parsed[laneIdx].some((cell) => cell.ms != null && !cell.carried));
+    const sparksEl = document.getElementById('sparks');
+    const quantile = (values, share) => {
+      if (!values.length) return null;
+      const sorted = values.slice().sort((left, right) => left - right);
+      return sorted[Math.min(sorted.length - 1, Math.floor(share * (sorted.length - 1)))];
+    };
+    function renderSparks() {
+      const len = view.to - view.from;
+      const cols = 600;
+      let html = '';
+      for (const cat of sparkCats) {
+        const laneIdx = LANES.indexOf(cat);
+        const sums = new Float64Array(cols), counts = new Uint32Array(cols), fails = new Uint8Array(cols);
+        const values = [];
+        cycles.forEach((cyc, idx) => {
+          if (cyc.t < view.from || cyc.t >= view.to) return;
+          const cell = parsed[laneIdx][idx];
+          if (cell.carried) return;
+          const col = Math.min(cols - 1, Math.floor((cyc.t - view.from) / len * cols));
+          if (cell.ms != null) { sums[col] += cell.ms; counts[col] += 1; values.push(cell.ms); }
+          if (cell.state === 'fail') fails[col] = 1;
+        });
+        const median = quantile(values, 0.5), p95 = quantile(values, 0.95), p99 = quantile(values, 0.99);
+        const ymax = Math.max(1, Math.ceil((p99 || 1) * 1.15));
+        let line = '', area = '', open = false, lastX = 0;
+        for (let col = 0; col < cols; col++) {
+          if (!counts[col]) {
+            if (open) { area += `L${lastX},44Z`; open = false; }
+            continue;
+          }
+          const xPos = ((col + 0.5) / cols * 1000).toFixed(1);
+          const yPos = (44 - Math.min(1, sums[col] / counts[col] / ymax) * 40).toFixed(1);
+          if (!open) { line += `M${xPos},${yPos}`; area += `M${xPos},44L${xPos},${yPos}`; open = true; } else { line += `L${xPos},${yPos}`; area += `L${xPos},${yPos}`; }
+          lastX = xPos;
+        }
+        if (open) area += `L${lastX},44Z`;
+        let ticks = '';
+        for (let col = 0; col < cols; col++) if (fails[col]) ticks += `<rect class="failtick" x="${(col / cols * 1000).toFixed(1)}" y="40" width="${Math.max(2, 1000 / cols).toFixed(1)}" height="4"></rect>`;
+        html += `<div class="spark" data-cat="${cat}"><div class="name" title="${esc(data.laneNames[cat] || cat)}">${esc(SHORT[cat] || cat)}</div>` +
+          `<div class="plot"><svg viewBox="0 0 1000 44" preserveAspectRatio="none" aria-label="${esc(SHORT[cat] || cat)}: задержка"><path class="area" d="${area}"></path><path class="line" d="${line}"></path>${ticks}</svg>` +
+          `<span class="ymax">${values.length ? `${ymax} мс` : ''}</span><div class="cursor"></div></div>` +
+          `<div class="stat">${values.length ? `мед. ${median} мс<br>95% ${p95} мс` : 'нет ответов'}</div></div>`;
+      }
+      sparksEl.innerHTML = html || '<p class="muted">Нет данных о задержках за выбранный отрезок</p>';
+    }
+    const nearestCycle = (sec) => {
+      let low = 0, high = cycles.length - 1;
+      while (low < high) { const mid = (low + high) >> 1; if (cycles[mid].t < sec) low = mid + 1; else high = mid; }
+      if (low > 0 && Math.abs(cycles[low - 1].t - sec) < Math.abs(cycles[low].t - sec)) low -= 1;
+      return low;
+    };
+    sparksEl.addEventListener('pointermove', (evt) => {
+      const plot = sparksEl.querySelector('.plot');
+      if (!plot || !cycles.length) return;
+      const rect = plot.getBoundingClientRect();
+      const frac = (evt.clientX - rect.left) / rect.width;
+      if (frac < 0 || frac > 1) { sparksEl.classList.remove('hover'); tip.style.display = 'none'; return; }
+      sparksEl.classList.add('hover');
+      sparksEl.querySelectorAll('.cursor').forEach((el) => { el.style.left = `${(frac * 100).toFixed(2)}%`; });
+      const idx = nearestCycle(view.from + frac * (view.to - view.from));
+      const cyc = cycles[idx];
+      const lines = sparkCats.map((cat) => {
+        const cell = parsed[LANES.indexOf(cat)][idx];
+        const value = cell.carried || cell.state === 'none' ? '-' : cell.state === 'fail' ? 'не ответил' : cell.ms != null ? `${cell.ms} мс` : '-';
+        return `${esc(SHORT[cat] || cat)}: ${value}`;
+      });
+      tip.innerHTML = `<b>${hms(cyc.t)}</b> ${badge(verdictClass(cyc.verdict), cyc.verdict)}<br>${lines.join('<br>')}`;
+      tip.style.display = 'block';
+      moveTip(evt);
+    });
+    sparksEl.addEventListener('pointerleave', () => { sparksEl.classList.remove('hover'); tip.style.display = 'none'; });
+
+    setPreset('day');
+
+    // ---------- участки за день ----------
+    const catRows = LANES.map((cat, laneIdx) => {
+      let okSum = 0, totalSum = 0, badCycles = 0, firstBad = null, lastBad = null;
+      const values = [];
+      const codes = new Map();
+      parsed[laneIdx].forEach((cell, idx) => {
+        if (cell.carried || !cell.total) return;
+        okSum += cell.ok; totalSum += cell.total;
+        if (cell.ms != null) values.push(cell.ms);
+        if (cell.state !== 'ok') {
+          badCycles += 1;
+          if (firstBad === null) firstBad = cycles[idx].t;
+          lastBad = cycles[idx].t;
+          for (const item of catErrors(cycles[idx].fails, cat)) { const code = errCode(item); codes.set(code, (codes.get(code) || 0) + 1); }
+        }
+      });
+      return { cat, okSum, totalSum, badCycles, firstBad, lastBad, values, codes };
+    }).filter((row) => row.totalSum);
+    document.getElementById('cat-day').innerHTML =
+      `<thead><tr><th>Участок</th><th class="num">Успешно</th><th class="num">Доступность</th><th class="num">Медиана</th><th class="num">95%</th><th class="num">Макс.</th>` +
+      `<th class="num">Циклов с ошибками</th><th class="num">Первая / последняя</th><th>Частые ошибки</th></tr></thead><tbody>` +
+      catRows.map((row) => {
+        const pct = 100 * row.okSum / row.totalSum;
+        const codes = [...row.codes.entries()].sort((left, right) => right[1] - left[1]).slice(0, 4).map(([code, count]) => `${esc(code)} ×${count}`).join(', ');
+        return `<tr><td title="${esc(data.laneNames[row.cat] || row.cat)}">${esc(SHORT[row.cat] || row.cat)}</td><td class="num">${row.okSum}/${row.totalSum}</td>${pctCell(pct)}` +
+          `<td class="num">${row.values.length ? `${quantile(row.values, 0.5)} мс` : '-'}</td><td class="num">${row.values.length ? `${quantile(row.values, 0.95)} мс` : '-'}</td>` +
+          `<td class="num">${row.values.length ? `${Math.max(...row.values)} мс` : '-'}</td><td class="num">${row.badCycles || '-'}</td>` +
+          `<td class="num">${row.firstBad === null ? '-' : `${hm(row.firstBad)} / ${hm(row.lastBad)}`}</td><td class="mono muted">${codes}</td></tr>`;
+      }).join('') + '</tbody>';
+
+    // ---------- по часам ----------
+    const hourRows = new Map(hourly.map((row) => [num(row.Hour), row]));
+    const hoursList = Array.from({ length: 24 }, (unused, hour) => hour);
+    document.getElementById('hours-legend').innerHTML = legendHtml([['HARD', CLASS_LABEL.HARD], ['SOFT', CLASS_LABEL.SOFT], ['LOSS', CLASS_LABEL.LOSS]]);
+    const hourBad = (hour) => { const row = hourRows.get(hour); return row ? num(row.HardMin) + num(row.SoftMin) + num(row.LossMin) : 0; };
+    barChart(document.getElementById('hours-chart'), hoursList,
+      (hour) => { const row = hourRows.get(hour); return row ? [['HARD', num(row.HardMin)], ['SOFT', num(row.SoftMin)], ['LOSS', num(row.LossMin)]] : []; },
+      Math.max(1, Math.ceil(Math.max(0, ...hoursList.map(hourBad)))), ' мин',
+      (hour) => {
+        const row = hourRows.get(hour);
+        if (!row) return `<b>${pad(hour)}:00-${pad(hour + 1)}:00</b><br>мониторинг не работал`;
+        return `<b>${pad(hour)}:00-${pad(hour + 1)}:00</b><br>мониторинг: ${fmtDur(num(row.MonitoredMin) * 60)}<br>${dot('HARD')} сеть/провайдер: ${fmtDur(num(row.HardMin) * 60)}` +
+          `<br>${dot('SOFT')} Cloudflare/Steam: ${fmtDur(num(row.SoftMin) * 60)}<br>${dot('LOSS')} потери: ${fmtDur(num(row.LossMin) * 60)}`;
+      },
+      (hour) => pad(hour));
+
+    // ---------- трассировки ----------
+    const traces = arr(data.traces).slice().reverse();
+    document.getElementById('traces').innerHTML = traces.length
+      ? traces.map((item) => `<details><summary><span class="mono">${esc(item.Time.slice(11))}</span> ${esc(item.Target)}` +
+          `${item.Reason ? ` - <span class="muted">${esc(item.Reason)}</span>` : ''}</summary>` +
+          `${item.Text ? `<pre>${esc(item.Text)}</pre>` : '<p class="muted">Файла трассировки уже нет (удалён очисткой или ещё пишется)</p>'}` +
+          `<p class="muted mono"><a href="../traces/${encodeURIComponent(item.Name)}">traces\\${esc(item.Name)}</a></p></details>`).join('')
+      : '<p class="muted">За день трассировок не было</p>';
+  }
+
   // ---------- инциденты ----------
   const filterState = { classes: new Set(['HARD', 'SOFT', 'LOSS']), day: '', text: '' };
   const filtersEl = document.getElementById('inc-filters');
@@ -564,16 +975,30 @@ dl.help dd { margin: 0; color: var(--text2); }
   renderIncidents();
 
   // ---------- события ----------
-  const EVENT_LABEL = { START: 'старт', STOP: 'стоп', RESUME: 'выход из сна', LINK: 'линк', ROUTE_CHANGE: 'смена маршрута', PUBLIC_IP: 'внешний IP', WAIT: 'ожидание сети', PAUSE: 'пауза', CONTINUE: 'возобновлён', ERROR: 'ошибка скрипта' };
-  document.getElementById('events').innerHTML = events.length
-    ? `<thead><tr><th>Время</th><th>Событие</th><th>Подробности</th></tr></thead><tbody>` +
-      events.slice().reverse().slice(0, 200).map((evt) => `<tr><td class="nowrap">${esc(evt.Time.slice(5))}</td><td class="nowrap">${esc(EVENT_LABEL[evt.Type] || evt.Type)}</td>` +
-        `<td class="sample mono">${esc(evt.Text)}</td></tr>`).join('') + '</tbody>'
-    : '<tbody><tr><td class="muted">Событий за период нет (events.log хранится столько же, сколько сырые данные)</td></tr></tbody>';
+  const EVENT_LABEL = {
+    START: 'старт', STOP: 'стоп', RESUME: 'выход из сна', LINK: 'линк', ROUTE_CHANGE: 'смена маршрута', ROUTE: 'новый маршрут', PUBLIC_IP: 'внешний IP',
+    WAIT: 'ожидание сети', PAUSE: 'пауза', CONTINUE: 'возобновлён', ERROR: 'ошибка скрипта', CSV: 'запись CSV',
+    VERDICT: 'вердикт', TRACE: 'трассировка', NOTIFY: 'уведомление', IPV6: 'IPv6', SNAPSHOT: 'снапшот', HISTORY: 'сводки', CLEANUP: 'очистка',
+    PROBE: 'перепроверка', CHECK: 'быстрая проверка', AUTOSTART: 'автозапуск', STEAM_CM: 'серверы Steam',
+  };
+  services.forEach((svc) => { EVENT_LABEL[svc.key] = svc.name; });
+  if (isDay) document.getElementById('events-sub').textContent = 'Все записи events.log за день: смена вердикта, трассировки, уведомления, IPv6, доп. сервисы, старт и стоп.';
+  const EVENTS_LIMIT = isDay ? 3000 : 200;
+  function renderEvents(needle) {
+    const rows = events.filter((evt) => !needle || `${evt.Type} ${EVENT_LABEL[evt.Type] || ''} ${evt.Text}`.toLowerCase().includes(needle)).slice().reverse();
+    document.getElementById('events').innerHTML = rows.length
+      ? `<thead><tr><th>Время</th><th>Событие</th><th>Подробности</th></tr></thead><tbody>` +
+        rows.slice(0, EVENTS_LIMIT).map((evt) => `<tr><td class="nowrap">${esc(isDay ? evt.Time.slice(11) : evt.Time.slice(5))}</td><td class="nowrap">${esc(EVENT_LABEL[evt.Type] || evt.Type)}</td>` +
+          `<td class="sample mono">${esc(evt.Text)}</td></tr>`).join('') + '</tbody>'
+      : `<tbody><tr><td class="muted">${needle ? 'Нет событий под поиск' : 'Событий за период нет (events.log хранится столько же, сколько сырые данные)'}</td></tr></tbody>`;
+  }
+  document.getElementById('events-search').addEventListener('input', (evt) => renderEvents(evt.target.value.trim().toLowerCase()));
+  renderEvents('');
 
   // ---------- справочник ----------
   document.getElementById('help').innerHTML = Object.entries(data.verdictHelp || {})
-    .map(([key, text]) => `<dt>${esc(key)}</dt><dd>${esc(text)}</dd>`).join('');
+    .map(([key, text]) => `<dt>${esc(key)}</dt><dd>${esc(text)}</dd>`).join('') +
+    services.map((svc) => Object.entries(svc.help || {}).map(([key, text]) => `<dt>${esc(svc.name)} ${esc(key)}</dt><dd>${esc(text)}</dd>`).join('')).join('');
 })();
 </script>
 </body>

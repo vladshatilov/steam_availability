@@ -120,6 +120,14 @@ Describe 'Get-Verdict' {
         $judged.Unexplained | Should -BeNullOrEmpty
     }
 
+    It 'Apple Music лежит -> OK и не LOSS: проверка дополнительная' {
+        $checks = New-HealthyChecks
+        $checks += New-TestCheck 'APPLE_MUSIC' 'https://music.apple.com/' $false
+        $checks += New-TestCheck 'APPLE_MUSIC' 'https://play.itunes.apple.com/' $false
+        $res = Get-Verdict -Checks $checks -PrevUnexplained @('APPLE_MUSIC|https://music.apple.com/')
+        $res.Verdict | Should -Be 'OK'
+        $res.Unexplained | Should -HaveCount 0
+    }
     It 'IPv6 + одиночный сбой другой проверки -> не LOSS' {
         $checks = @(Set-Failed (New-HealthyChecks) 'INTL_PING' 'timedout' '8.8.8.8') + @(New-TestCheck 'IPV6' '2001:4860:4860::8888' $false)
         (Get-Verdict -Checks $checks).Verdict | Should -Be 'OK'
@@ -176,6 +184,107 @@ Describe 'Get-Ipv6State' {
 
     It 'не проверялся -> пусто' {
         Get-Ipv6State ([pscustomobject]@{ IPV6 = '-'; Fails = '' }) | Should -Be ''
+    }
+}
+
+Describe 'Apple Music' {
+    It 'состояние по ячейке CSV' {
+        Get-ServiceState ([pscustomobject]@{ APPLE_MUSIC = '4/4 150ms' }) 'APPLE_MUSIC' | Should -Be 'OK'
+        Get-ServiceState ([pscustomobject]@{ APPLE_MUSIC = '0/4' }) 'APPLE_MUSIC' | Should -Be 'DOWN'
+        Get-ServiceState ([pscustomobject]@{ APPLE_MUSIC = '3/4 200ms' }) 'APPLE_MUSIC' | Should -Be 'PARTIAL'
+        Get-ServiceState ([pscustomobject]@{ APPLE_MUSIC = '-' }) 'APPLE_MUSIC' | Should -Be ''
+        Get-ServiceState ([pscustomobject]@{ Verdict = 'OK' }) 'APPLE_MUSIC' | Should -Be ''      # данные старых версий
+    }
+
+    It 'событие только когда новое состояние держится 2 цикла; одиночный сбой - нет' {
+        Mock Write-NetEvent { }
+        Mock Invoke-Traces { }
+        $ctx = [pscustomobject]@{ SideStates = @{} }
+        $make = { param($cell) [pscustomobject]@{ Row = [pscustomobject]@{ Time = '2026-11-20 10:00:00'; APPLE_MUSIC = $cell; Fails = '' }; Checks = @() } }
+        Update-ServiceState $ctx (& $make '4/4 150ms') 'APPLE_MUSIC'      # старт в норме - не событие
+        Update-ServiceState $ctx (& $make '0/4') 'APPLE_MUSIC'            # один цикл - шум
+        Update-ServiceState $ctx (& $make '4/4 150ms') 'APPLE_MUSIC'
+        Should -Invoke Write-NetEvent -Times 0 -Exactly
+        Update-ServiceState $ctx (& $make '0/4') 'APPLE_MUSIC'
+        Update-ServiceState $ctx (& $make '0/4') 'APPLE_MUSIC'
+        Should -Invoke Write-NetEvent -Times 1 -Exactly -ParameterFilter { $Text -like 'APPLE_MUSIC OK -> DOWN*' }
+        Should -Invoke Invoke-Traces -Times 1 -Exactly
+        $ctx.SideStates.APPLE_MUSIC.Last | Should -Be 'DOWN'
+    }
+
+    It 'сбой Apple Music не трассируется флагом LOSS' {
+        $checks = @(New-TestCheck 'APPLE_MUSIC' 'https://music.apple.com/' $false; New-TestCheck 'RU_HTTP' 'https://vk.com/' $false)
+        $targets = Get-TraceTargets 'LOSS' $checks ([pscustomobject]@{ Gateway = '192.168.1.1' })
+        @($targets.Keys) | Should -Be @('vk.com')
+    }
+
+    It 'сервисы из SideServices: Apple Music включён, YouTube / Discord / Telegram по умолчанию выключены и не в CSV' {
+        $EnabledServices | Should -Be @('APPLE_MUSIC')
+        @($ServiceNames.Keys) | Should -Be @('APPLE_MUSIC', 'YOUTUBE', 'DISCORD', 'TELEGRAM')
+        $RowCats | Should -Contain 'APPLE_MUSIC'
+        $RowCats | Should -Not -Contain 'YOUTUBE'
+        $SideCats | Should -Contain 'TELEGRAM'
+    }
+
+    It 'включённый вручную сервис - тоже только дополнительно: OK, не LOSS, не трассируется вердиктом' {
+        $checks = New-HealthyChecks
+        $checks += New-TestCheck 'DISCORD' 'https://discord.com/api/v9/gateway' $false
+        $checks += New-TestCheck 'TELEGRAM' '149.154.167.51:443' $false
+        $res = Get-Verdict -Checks $checks -PrevUnexplained @('DISCORD|https://discord.com/api/v9/gateway')
+        $res.Verdict | Should -Be 'OK'
+        $res.Unexplained | Should -HaveCount 0
+        (Get-ServiceHelp 'DISCORD').DOWN | Should -BeLike '*Discord*'
+    }
+}
+
+Describe 'STOP при выключении Windows' {
+    It 'WM_ENDSESSION -> строка STOP с причиной, один раз; finally после этого STOP не дублирует' {
+        $dir = Join-Path $script:TestOut 'shutdown-case'
+        New-Item -ItemType Directory -Force -Path $dir | Out-Null
+        $probe = Join-Path $dir 'probe.ps1'
+        $script = Join-Path $PSScriptRoot '..\netmon.ps1'
+        @"
+. '$script' -OutDir '$dir'
+Register-ShutdownStop
+Add-Type -TypeDefinition 'using System; using System.Runtime.InteropServices; public static class TestUser32 { [DllImport("user32.dll")] public static extern IntPtr SendMessageW(IntPtr hwnd, uint msg, IntPtr wParam, IntPtr lParam); }'
+`$null = [TestUser32]::SendMessageW([NetmonShutdown]::Window, 0x16, [IntPtr]0, [IntPtr]0)
+`$null = [TestUser32]::SendMessageW([NetmonShutdown]::Window, 0x16, [IntPtr]1, [IntPtr]0)
+`$null = [TestUser32]::SendMessageW([NetmonShutdown]::Window, 0x16, [IntPtr]1, [IntPtr]0)
+Test-StopPending
+"@ | Set-Content $probe -Encoding utf8
+        $pending = pwsh -NoProfile -File $probe 6>$null | Select-Object -Last 1
+        $pending | Should -Be 'False'
+        $lines = @(Get-Content (Join-Path $dir 'events.log') | Where-Object { $_ -match ' STOP' })
+        $lines | Should -HaveCount 1
+        $lines[0] | Should -Match '^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d STOP \(выключение или перезагрузка Windows\)$'
+    }
+}
+
+Describe 'Хранение данных' {
+    It 'возраст файлов и снапшотов - по имени, а не по LastWriteTime' {
+        Get-DataStamp ([pscustomobject]@{ Name = 'cycles_20261120.csv'; LastWriteTime = Get-Date }) | Should -Be ([datetime]'2026-11-21')
+        Get-DataStamp ([pscustomobject]@{ Name = 'cycles_20261120_old_101010.csv'; LastWriteTime = Get-Date }) | Should -Be ([datetime]'2026-11-21')
+        Get-DataStamp ([pscustomobject]@{ Name = '20261120_101500'; LastWriteTime = Get-Date }) | Should -Be ([datetime]'2026-11-20 10:15:00')
+        Get-DataStamp ([pscustomobject]@{ Name = '20261120_101500_LOSS_8.8.8.8.txt'; LastWriteTime = Get-Date }) | Should -Be ([datetime]'2026-11-20 10:15:00')
+        Get-DataStamp ([pscustomobject]@{ Name = 'steam_cm.json'; LastWriteTime = [datetime]'2026-01-01' }) | Should -Be ([datetime]'2026-01-01')
+    }
+
+    It 'очистка: старые CSV, трассировки и снапшоты (кроме последних) удаляются, даже если папку скопировали' {
+        $dir = Join-Path $script:TestOut 'cleanup-case'
+        $script = Join-Path $PSScriptRoot '..\netmon.ps1'
+        $old = (Get-Date).AddDays(-30)
+        $fresh = Get-Date
+        New-Item -ItemType Directory -Force -Path (Join-Path $dir 'traces') | Out-Null
+        foreach ($day in $old, $fresh) {
+            '"Time","Verdict"' | Set-Content (Join-Path $dir ('cycles_{0:yyyyMMdd}.csv' -f $day)) -Encoding utf8
+            'x' | Set-Content (Join-Path $dir ('traces\{0:yyyyMMdd_HHmmss}_LOSS_1.1.1.1.txt' -f $day)) -Encoding utf8
+        }
+        foreach ($idx in 1..5) { New-Item -ItemType Directory -Force -Path (Join-Path $dir ('snapshots\{0:yyyyMMdd_HHmmss}' -f $old.AddMinutes($idx))) | Out-Null }
+        # у всех файлов и папок "сегодняшний" LastWriteTime - как после копирования папки
+        $null = pwsh -NoProfile -Command ". '$script' -OutDir '$dir'; Invoke-Cleanup 10" 6>$null
+        @(Get-ChildItem $dir -Filter 'cycles_*.csv').Name | Should -Be @('cycles_{0:yyyyMMdd}.csv' -f $fresh)
+        @(Get-ChildItem (Join-Path $dir 'traces')) | Should -HaveCount 1
+        @(Get-ChildItem (Join-Path $dir 'snapshots')) | Should -HaveCount $Cfg.KeepSnapshots
     }
 }
 
@@ -284,6 +393,65 @@ Describe 'История: Get-DayStats / Update-History' {
         $data = $json | ConvertFrom-Json
         @($data.daily) | Should -HaveCount 2
         @($data.incidents)[0].Verdict | Should -Be 'CF_DOWN'
+        # события - плоский список объектов, а не массив в массиве (иначе таблица событий в отчёте ломалась)
+        $data.PSObject.Properties.Name | Should -Contain 'events'
+        foreach ($evt in @($data.events)) { $evt.Time | Should -Not -BeNullOrEmpty }
+    }
+
+    It 'подробный HTML-отчёт за день: каждый цикл, без вложенных массивов событий' {
+        $dir = Join-Path $script:TestOut 'hist-case'
+        $script = Join-Path $PSScriptRoot '..\netmon.ps1'
+        Add-Content (Join-Path $dir 'events.log') '2026-11-20 10:10:00 VERDICT OK -> CF_DOWN | X:y=timeout' -Encoding utf8
+        $path = pwsh -NoProfile -Command ". '$script' -OutDir '$dir'; Save-DayHtmlReport ([datetime]'2026-11-20')" 6>$null | Select-Object -Last 1
+        $json = [regex]::Match((Get-Content $path -Raw), '(?s)<script id="netmon-data" type="application/json">(.*?)</script>').Groups[1].Value
+        $data = $json | ConvertFrom-Json
+        $data.mode | Should -Be 'day'
+        @($data.cycles) | Should -HaveCount $script:Rows.Count
+        @($data.cycles)[0][0] | Should -Be 36000                     # 10:00:00 - секунда от полуночи
+        @($data.cycles)[0].Count | Should -Be ($RowCats.Count + 3)   # время, вердикт, ячейки, ошибки
+        @($data.events)[0].Type | Should -Be 'VERDICT'
+    }
+
+    It 'подробный отчёт за день без данных - понятная ошибка' {
+        { Save-DayHtmlReport ([datetime]'2001-01-01') } | Should -Throw '*Нет данных мониторинга*'
+    }
+
+    It 'новая колонка в сводке: daily.csv переписывается с общим заголовком, старые строки сохраняются' {
+        $hist = Join-Path $script:TestOut 'hist-migrate'
+        New-Item -ItemType Directory -Force -Path $hist | Out-Null
+        $HistoryDir = $hist
+        '"Date","UptimePct"', '"2026-11-01","99"' | Set-Content (Join-Path $hist 'daily.csv') -Encoding utf8
+        Save-HistoryRows 'daily.csv' @([pscustomobject][ordered]@{ Date = '2026-11-02'; UptimePct = '98'; AM_DownMin = '5' })
+        $rows = @(Import-Csv (Join-Path $hist 'daily.csv'))
+        $rows | Should -HaveCount 2
+        $rows[0].Date | Should -Be '2026-11-01'
+        $rows[0].AM_DownMin | Should -Be ''
+        $rows[1].AM_DownMin | Should -Be '5'
+        # следующий день с тем же набором колонок просто дописывается
+        Save-HistoryRows 'daily.csv' @([pscustomobject][ordered]@{ Date = '2026-11-03'; UptimePct = '97'; AM_DownMin = '0' })
+        @(Import-Csv (Join-Path $hist 'daily.csv')) | Should -HaveCount 3
+    }
+
+    It 'Apple Music: минуты без него в daily и периоды с классом SIDE, в основные сбои не входят' {
+        $rows = @(for ($sec = 0; $sec -lt 600; $sec += 15) {
+                $row = New-CycleRow ($script:Day.AddHours(15).AddSeconds($sec))
+                $down = $sec -ge 120 -and $sec -lt 240
+                $row | Add-Member APPLE_MUSIC $(if ($down) { '0/4' } else { '4/4 150ms' })
+                if ($down) { $row.Fails = 'APPLE_MUSIC:music.apple.com=tls_reset' }
+                $row
+            })
+        Add-RowWeights $rows 60
+        $stats = Get-DayStats $rows 60
+        $stats.Daily.APPLE_MUSIC_DownMin | Should -Be '2'
+        $stats.Daily.APPLE_MUSIC_CheckedMin | Should -Be '10'
+        $stats.Daily.PSObject.Properties.Name | Should -Not -Contain 'YOUTUBE_DownMin'      # выключен и нет данных
+        $stats.Daily.UptimePct | Should -Be '100'
+        $stats.Daily.Incidents | Should -Be 0
+        $apple = @($stats.Incidents | Where-Object Class -EQ 'SIDE')
+        $apple | Should -HaveCount 1
+        $apple[0].Verdict | Should -Be 'APPLE_MUSIC_DOWN'
+        $apple[0].DurationSec | Should -Be 120
+        $apple[0].Sample | Should -Be 'APPLE_MUSIC:music.apple.com=tls_reset'
     }
 }
 
@@ -541,5 +709,20 @@ Describe 'Save-CycleRow' {
         Save-CycleRow $row
         (Get-Content $csv -TotalCount 1) | Should -Be '"Time","Verdict","IPV6"'
         @(Get-ChildItem $script:TestOut -Filter 'cycles_20261126_old_*.csv') | Should -HaveCount 1
+    }
+
+    It 'CSV открыт в Excel (запись запрещена): мониторинг не падает, строки дописываются, когда файл освободится' {
+        Mock Write-NetEvent { }
+        $csv = Join-Path $script:TestOut 'cycles_20261127.csv'
+        $make = { param($sec) [pscustomobject]@{ Time = '2026-11-27 12:00:{0:00}' -f $sec; Verdict = 'OK'; IPV6 = '-' } }
+        Save-CycleRow (& $make 0)
+        $lock = [IO.File]::Open($csv, 'Open', 'ReadWrite', 'None')
+        try {
+            { Save-CycleRow (& $make 15) } | Should -Not -Throw
+            { Save-CycleRow (& $make 30) } | Should -Not -Throw
+        } finally { $lock.Dispose() }
+        Save-CycleRow (& $make 45)
+        @(Import-Csv $csv).Time | Should -Be @('2026-11-27 12:00:00', '2026-11-27 12:00:15', '2026-11-27 12:00:30', '2026-11-27 12:00:45')
+        $PendingCycleRows.Count | Should -Be 0
     }
 }
